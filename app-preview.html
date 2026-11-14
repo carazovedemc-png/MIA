@@ -1,0 +1,1384 @@
+<!DOCTYPE html>
+<!--
+ MIA AI — интерфейс (HTML/JS в WebView). Здесь ТОЛЬКО интерфейс: ни демо-данных, ни имитации логики нет.
+ КАК ПРИВЯЗАТЬ (Android):
+  1) webView.addJavascriptInterface(obj,"Mia"); у obj один метод: @JavascriptInterface fun call(id:String, json:String):String
+     — получает id из таблицы ниже и JSON-аргументы, возвращает JSON-строку результата ("{}" если вернуть нечего).
+  2) Асинхронные данные приложение шлёт в страницу: webView.evaluateJavascript("window.onXxx(<json>)").
+  3) Каждое место, где страница обращается к приложению, помечено комментарием /* @BRIDGE id=… */ (кто вызывает, что передаёт, что вернуть).
+  Если моста нет (файл открыт в браузере), страница ничего не выдумывает: пустые состояния и подсказка «Нет связи с приложением: <id>».
+ ТАБЛИЦА «кнопка → функция → bridge id» (страница → приложение, Mia.call):
+  загрузка/любое изменение настроек → sv()            → settings.all / settings.set {все поля S}
+  Отправить, Enter, чип-подсказка   → send()           → chat.send {text,attachments:[{n,u}]}   ответ: onChatToken(t) / onChatDone(t)
+  Микрофон в поле ввода             → [data-mic]       → voice.start / voice.stop               результат: onChatDictate(text)
+  Live, микрофон Live, ✕ Live       → [data-live|lm|lx]→ voice.start / voice.stop {live:true}
+  TTS, + / −                        → tts()            → tts.speak {text,volume} / tts.stop     конец речи: onTtsEnd()
+  3D                                → [data-3d]        → scene.show
+  Плюс (фото/файл)                  → [data-ap]        → attach.pick {kind:'image'|'file'} → {items:[{n,u}]}
+  Виджет «Усилие» (ползунок/чипы)    → efInit()        → effort.set {level:0..5,mult:1|5|10} (то же сохраняется в S.pw / S.pwm); обратно: EffortWidget.set(level,mult)
+  Виджеты (погода, курс, нагрузка, токены) → wload()   → widgets.data → {weather:{t,d},rate:{v,ch},stats:{ram,cpu,temp},tok:{used,limit,req,reqLimit}}; push: onWidgetData(obj)
+  Плеер ⏮ ⏯ ⏭ ✕                     → [data-mc]        → media.control {action:'prev|toggle|next|close'}; состояние: onMediaState({visible,title,artist,cover,playing})
+  Экран «Модели», «Найти модели»     → mload()          → models.list → {models:[{n,p}]} (n — имя VRM, p — превью-картинка из движка: url или data-URI)
+  Карточка модели                   → [data-mdl]       → model.select {name}
+  «Папка с моделями»                → [data-b=folder]  → models.folder
+  Свет/Оверлей (ползунки, цвета, тумблеры) → sv()      → settings.set; приложение применяет ключи: lightC,bright,hair,scale,fps,ovW,ovH,ovOp,lock,snap,phys,frame,btns,show3d,voiceOnly,model
+  «Сбросить позицию»                → [data-b=resetpos]→ overlay.reset
+  Аккаунт: открытие / Войти / Выйти → accSet()         → account.info / account.login / account.logout  → {auth,nick,email,avatar,plan,usage:{req,reqLimit,tokens,tokenLimit}}
+  Аккаунт: фото / бейдж плана / сброс / экспорт → account.avatar→{uri} / account.plans / account.reset / data.export {json}
+  Редактор команды «Проверить»      → [data-test]      → device.query {cond,param} → {ok}
+  Терминал (Enter)                  → trun()           → terminal.exec {cmd} → {out}; push: onTermOut(text)
+  Агент «Запустить/Остановить»      → agrun()          → agent.start {goal,caps} / agent.stop; push: onAgentSteps([[название,0|1|2]]), onAgentDone()
+  Боковая панель: чаты              → chload()         → chats.list → {chats:[{id,t}]}; chats.open {id} → {messages:[['u'|'b',текст]]}; chats.new
+  Логи                              → R()              → logs.tail {n} → {lines:[[время,источник,текст,категория]]} / logs.clear / logs.copy {text}
+  Разрешения                        → R(), [data-t]    → perms.status / perms.request {name}
+  О приложении                      → R(), [data-abu|abl|absh] + openLk() → app.info→{version,build} / app.checkUpdate→{text} / app.licenses / app.share {title,text,url} / app.openUrl {url}
+ Как читать код: DATA (справочники и значения по умолчанию) · BUILDERS (строки списков) · SC (схема настроек) · VIEW (экраны) · EVENTS (все клики по data-*; над каждой веткой написано, что делает кнопка).
+-->
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mia AI</title>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600&family=Unbounded:wght@600;700&display=swap" rel="stylesheet">
+<style>
+/* ===== TOKENS ===== */
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+--bg:#08080c;--fg:#fff;--mut:#8b8b97;--card:rgba(255,255,255,.045);--bd:rgba(255,255,255,.09);--dk:16,16,22;
+--g1:#5b21ff;--g2:#8b3dff;--rad:16px;--ease:cubic-bezier(.22,1,.36,1);--dur:.4s;
+--f:'Manrope',system-ui,sans-serif;--fh:'Unbounded','Manrope',system-ui,sans-serif}
+[data-th=green]{--g1:#0fbf7a;--g2:#0a7a52}
+[data-th=pink]{--bg:#ecaeae;--fg:#1c1215;--mut:rgba(28,18,21,.55);--card:rgba(255,255,255,.38);--bd:rgba(255,255,255,.55);--dk:250,226,226;--g1:#b8447f;--g2:transparent}
+[data-th=mono]{--bg:#141414;--g1:#9a9a9a;--g2:#3d3d3d}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font-family:var(--f);-webkit-tap-highlight-color:transparent;transition:background var(--dur)}
+*{box-sizing:border-box}
+#app{position:relative;height:100%;max-width:460px;margin:0 auto;overflow:hidden}
+/* ФОНЫ: .bg контейнер, .bl размытые пятна, .wv волны темы «Роза» */
+.bg{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.bl{position:absolute;border-radius:50%;filter:blur(70px);opacity:.8;animation:drift 14s ease-in-out infinite alternate}
+.b1{width:95%;height:34%;left:-20%;top:28%;background:var(--g1);transform:rotate(-18deg)}
+.b2{width:70%;height:26%;right:-25%;top:42%;background:var(--g2);animation-delay:-6s;animation-duration:18s}
+.wv{position:absolute;left:0;top:34%;width:220%;height:34%;display:none;animation:slide 24s linear infinite alternate}
+[data-th=pink] .wv{display:block}[data-th=pink] .bl{display:none}
+.wv path{fill:none;stroke:var(--g1);stroke-width:1.2;opacity:.65;transform-origin:center;animation:wave 6s ease-in-out infinite alternate}
+body.noanim .bl,body.noanim .wv,body.noanim .wv path{animation:none}
+@keyframes drift{to{transform:translate(12%,-14%) rotate(8deg) scale(1.12)}}
+@keyframes slide{to{transform:translateX(-45%)}}
+@keyframes wave{to{transform:scaleY(.55) translateY(14px)}}
+@keyframes up{from{transform:translateY(100%)}}
+@keyframes fin{from{opacity:0;transform:translateY(12px)}}
+@keyframes eq{50%{transform:scaleY(.3)}}
+/* .scr — прокручиваемый контейнер текущего экрана */
+.scr{position:absolute;inset:0;overflow-y:auto;padding:12px 16px 30px;z-index:1;scrollbar-width:none}
+.scr.in>*{animation:fin var(--dur) var(--ease) both}
+h1{font:600 20px var(--f);margin:0;letter-spacing:-.3px}
+h6{font:500 10.5px var(--f);letter-spacing:1.4px;color:var(--mut);margin:20px 4px 8px;text-transform:uppercase}
+/* .hd — шапка вложенного экрана; .ib — круглая кнопка-иконка */
+.hd{display:flex;align-items:center;gap:10px;height:52px;margin-bottom:6px}.hd h1{flex:1}
+.ib{width:36px;height:36px;border-radius:50%;border:1px solid var(--bd);background:transparent;color:var(--fg);display:grid;place-items:center;cursor:pointer;flex:none;transition:background .2s,transform .15s}
+.ib:active{transform:scale(.92);background:var(--bd)}
+/* .card — карточка-группа настроек; .row — строка внутри неё; .blk — блок с ползунком/сегментами/полем */
+.card{background:var(--card);border:1px solid var(--bd);border-radius:var(--rad);backdrop-filter:blur(14px);overflow:hidden}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;cursor:pointer;border-bottom:1px solid var(--bd);transition:background .2s}
+.row:last-child{border:0}.row:active{background:var(--bd)}
+.row b,.blk b{font-weight:500;font-size:14px;display:block}.row small{display:block;color:var(--mut);font-size:12px;margin-top:2px;font-weight:400}
+.row svg{color:var(--mut);flex:none}
+.blk{padding:12px 14px;border-bottom:1px solid var(--bd)}.blk:last-child{border:0}
+.sh{display:flex;justify-content:space-between}.sh em{font-style:normal;color:var(--mut);font-size:12.5px}
+/* .tg — переключатель on/off */
+.tg{width:38px;height:22px;border-radius:11px;background:var(--bd);position:relative;flex:none;transition:background .25s}
+.tg:after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:var(--fg);transition:transform .3s var(--ease)}
+.tg.on{background:var(--fg)}.tg.on:after{background:var(--bg);transform:translateX(16px)}
+/* .seg — сегментный выбор (несколько вариантов в одной полосе) */
+.seg{display:flex;gap:2px;border:1px solid var(--bd);border-radius:11px;padding:2px;margin-top:9px}
+.seg u{flex:1;text-align:center;text-decoration:none;font-size:12.5px;font-weight:500;padding:7px 4px;border-radius:9px;cursor:pointer;color:var(--mut);transition:.25s}
+.seg u.on{background:var(--fg);color:var(--bg)}
+input[type=range]{width:100%;margin:10px 0 0;accent-color:var(--fg);height:3px}
+.cols{display:flex;gap:12px;margin-top:10px}.cols i{width:26px;height:26px;border-radius:50%;outline:1px solid var(--bd);cursor:pointer;border:2px solid transparent}
+.cols i.on{border-color:var(--bg);outline:1.5px solid var(--fg)}
+input[type=text],input[type=password],select{width:100%;background:transparent;border:1px solid var(--bd);color:var(--fg);border-radius:11px;padding:10px 12px;font:400 14px var(--f);margin-top:8px;outline:0}
+select option{color:#111}
+/* .btn — стандартная кнопка; .pill — маленькая метка статуса */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:transparent;border:1px solid var(--bd);color:var(--fg);border-radius:999px;padding:7px 14px;font:500 13px var(--f);cursor:pointer;transition:transform .15s,background .25s}
+.btn:active{transform:scale(.95);background:var(--bd)}.btn.act{background:var(--fg);color:var(--bg);border-color:var(--fg)}.btn.red{color:#ff6b6b}.btn.full{width:100%;margin-top:4px}
+.pill{font-size:11.5px;font-weight:500;padding:4px 9px;border-radius:20px;border:1px solid var(--bd);color:var(--mut)}.pill.ok{color:#2fd37c;border-color:rgba(47,211,124,.35)}
+/* CHAT */
+/* ЧАТ: .cht корень экрана; .top шапка с меню и выбором провайдера; .mdp выпадающий список */
+.cht{position:relative;display:flex;flex-direction:column;height:100%}
+.top{display:flex;align-items:center;gap:8px;height:52px;flex:none;position:relative;z-index:6}
+.tt{font:600 15px var(--f)}
+.sel{display:flex;align-items:center;gap:4px;border:1px solid var(--bd);border-radius:999px;padding:5px 10px;font:500 12.5px var(--f);color:var(--mut);background:transparent;cursor:pointer}
+.mdp{position:absolute;left:0;top:50px;width:min(100%,320px);background:rgba(var(--dk),.92);backdrop-filter:blur(20px);border:1px solid var(--bd);border-radius:18px;padding:6px;z-index:9;animation:fin .25s var(--ease)}
+.mdp .row{border-radius:12px;border:0;padding:10px 12px}.mdp hr{border:0;border-top:1px solid var(--bd);margin:6px 8px}
+.mdp .seg{margin:4px 8px 8px}
+/* .msgs — лента сообщений; .mg — сообщение (u — пользователь, b — Mia AI); .em — пустой экран с логотипом */
+.msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:6px 0;scrollbar-width:none}
+.em{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:18px;position:relative;z-index:2}
+.lg{font:700 clamp(44px,15vw,62px) var(--fh);letter-spacing:-2px;position:relative;line-height:1;background:linear-gradient(180deg,var(--fg),var(--mut));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lg:after{content:"✦";position:absolute;right:-.5em;top:-.1em;font-size:.38em;-webkit-text-fill-color:var(--fg)}
+.sub{color:var(--mut);font-size:15px;margin-top:-4px}
+.chp{display:flex;flex-wrap:wrap;gap:7px;justify-content:center}
+.mg{max-width:84%;padding:10px 14px;border-radius:16px;font-size:14.5px;line-height:1.45;animation:fin .3s var(--ease)}
+.mg.u{align-self:flex-end;background:var(--fg);color:var(--bg);border-bottom-right-radius:5px}.mg.b{border:1px solid var(--bd);background:var(--card);border-bottom-left-radius:5px}
+/* .inp — поле ввода: плюс (вложения), текст, микрофон, Live, отправить */
+.inp{display:flex;gap:6px;align-items:center;border:1px solid var(--bd);background:var(--card);border-radius:24px;padding:5px 5px 5px 16px;backdrop-filter:blur(16px);position:relative;z-index:3;margin-bottom:6px}
+.inp input{flex:1;background:none;border:0;outline:0;color:var(--fg);font:400 15px var(--f);min-width:0}
+.inp .ib{border:0}.inp .ib.s{background:var(--fg);color:var(--bg)}
+/* ВИДЖЕТЫ главного экрана: .wg — виджет, .edb — панель «Добавить / Стиль / Готово» в режиме редактора */
+/* WIDGETS */
+.wg{position:absolute;display:flex;gap:10px;align-items:center;transform:scale(var(--z));transform-origin:top left;z-index:2;user-select:none;-webkit-user-select:none}
+.wg.ed{outline:1px dashed var(--mut);outline-offset:6px;border-radius:8px;touch-action:none;cursor:grab}
+.wg b{font:600 20px var(--f);display:block}.wg small{color:var(--mut);font-size:11.5px;display:block}.wg s{text-decoration:none;color:#ff6b6b;font-size:11px;font-weight:500}.dl{font:600 26px var(--f);width:34px;text-align:center}
+.wg .bars{width:118px;font-size:10px;font-weight:500}.bars div{margin-bottom:7px}.bars span{display:flex;justify-content:space-between;color:var(--mut)}.bars span b{font:500 10px var(--f);color:var(--fg);display:inline}
+.bars i{display:block;height:2px;border-radius:1px;background:var(--bd);margin-top:3px}.bars u{display:block;height:100%;background:var(--fg)}
+.wx,.wz{position:absolute;top:-18px;width:20px;height:20px;border-radius:50%;background:var(--fg);color:var(--bg);display:grid;place-items:center;cursor:pointer}.wx{right:-18px}.wz{right:8px}
+.edb{display:flex;gap:8px;justify-content:center;margin-bottom:10px;position:relative;z-index:3}
+/* MUSIC BUBBLE */
+/* БАБЛ МУЗЫКИ: .mu свёрнутый, .mx раскрытый плеер (перетаскиваются) */
+.mu{position:absolute;right:0;top:52px;z-index:7;border:1px solid var(--bd);background:rgba(var(--dk),.85);backdrop-filter:blur(16px);border-radius:999px;display:flex;align-items:center;gap:8px;padding:6px 12px 6px 8px;cursor:pointer;animation:fin .4s var(--ease);font-size:12px;font-weight:500}
+.eqb{display:flex;gap:2px;align-items:flex-end;height:14px}.eqb i{width:2px;height:100%;background:var(--fg);transform-origin:bottom;animation:eq .9s ease-in-out infinite}.eqb i:nth-child(2){animation-delay:-.3s}.eqb i:nth-child(3){animation-delay:-.6s}.eqb.p i{animation-play-state:paused}
+.mx{position:absolute;right:0;top:52px;z-index:7;width:226px;border:1px solid var(--bd);background:rgba(var(--dk),.9);backdrop-filter:blur(18px);border-radius:20px;padding:12px;animation:fin .35s var(--ease)}
+.mx .m{display:flex;gap:10px;align-items:center;cursor:pointer}.cv{width:38px;height:38px;border-radius:9px;background:linear-gradient(135deg,var(--g1),#222);flex:none}
+.mx b{font-size:13px;font-weight:500;display:block}.mx small{color:var(--mut);font-size:11.5px}
+.pc{display:flex;justify-content:space-between;align-items:center;margin-top:10px;padding:0 6px}.pc span{cursor:pointer;display:grid;place-items:center;width:30px;height:30px}
+.pb{background:var(--fg);color:var(--bg);border-radius:50%}
+/* DRAWER */
+/* БОКОВАЯ ПАНЕЛЬ: #sc затемнение, #dr панель, .dp её содержимое */
+#sc{position:absolute;inset:0;background:rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .3s;z-index:14}
+#dr{position:absolute;left:0;top:0;bottom:0;width:80%;max-width:310px;background:rgba(var(--dk),.97);backdrop-filter:blur(24px);border-right:1px solid var(--bd);transform:translateX(-102%);transition:transform var(--dur) var(--ease);z-index:15;padding:16px 14px;overflow-y:auto}
+.o #sc{opacity:1;pointer-events:auto}.o #dr{transform:none}
+.dh{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.lgs{font:700 18px var(--fh);letter-spacing:-.5px}
+.nb{width:100%;justify-content:flex-start;padding:10px 14px;border-radius:12px}
+.dr{display:flex;align-items:center;gap:12px;padding:10px 10px;border-radius:11px;font-size:14px;font-weight:500;cursor:pointer;color:var(--fg);transition:background .2s}
+.dr svg{color:var(--mut)}.dr:active{background:var(--bd)}
+/* SHEET */
+/* ШТОРКА: .shw подложка, .pn сама шторка */
+.shw{position:absolute;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}.shw.o{display:flex}
+.pn{width:100%;max-height:88%;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:24px 24px 0 0;padding:10px 16px 28px;animation:up var(--dur) var(--ease)}
+.gr{width:36px;height:4px;border-radius:2px;background:var(--bd);margin:0 auto 12px}
+.tr{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.tr span{border:1px solid var(--bd);border-radius:20px;padding:5px 5px 5px 11px;font-size:13px;display:flex;gap:4px;align-items:center}.tr span i{font-style:normal;color:var(--mut);cursor:pointer;padding:0 6px}
+.lgr{font:12px/1.5 ui-monospace,monospace;display:flex;gap:8px;padding:7px 4px;border-bottom:1px solid var(--bd)}.lgr i{font-style:normal;color:var(--mut)}
+.tabs{display:flex;gap:6px;overflow:auto;scrollbar-width:none}
+#toast{position:absolute;left:50%;bottom:80px;transform:translate(-50%,20px);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:20px;font:500 13px var(--f);opacity:0;transition:.35s var(--ease);z-index:30;pointer-events:none;white-space:nowrap}#toast.o{opacity:1;transform:translate(-50%,0)}
+
+/* ===== v3 ===== */
+h6{text-transform:none;letter-spacing:.2px;font-size:12px;margin:22px 6px 8px}
+.ib{border:0;background:var(--card)}.ib:active{background:var(--bd)}
+.card,.mg.b,.mx,.mu,.pn,.inp{border:0}
+.row,.blk{border-bottom:1px solid rgba(255,255,255,.05)}[data-th=pink] .row,[data-th=pink] .blk{border-color:rgba(0,0,0,.06)}
+.btn,.sel,.seg,.tr span,input[type=text],input[type=password],select{border:0;background:var(--card)}
+.pill:not(.ok){border:0;background:var(--card)}
+.btn.act{background:var(--fg)}
+.mdp{border:0;box-shadow:0 18px 50px rgba(0,0,0,.4);width:min(100%,250px)}
+.inp{padding:5px;gap:4px;border-radius:28px}.inp .ib{width:38px;height:38px;background:transparent}.inp input{padding-left:4px}
+.inp .ib.live,.inp .ib.s{background:var(--fg);color:var(--bg)}
+.inp .s,.inp.hv .live{display:none}.inp.hv .s{display:grid}
+.inp .ib.rec{color:#ff5a5a;animation:pls 1.2s infinite}
+@keyframes pls{50%{box-shadow:0 0 0 6px rgba(255,90,90,.18)}}
+.at{display:flex;gap:6px;overflow:auto;margin:0 0 6px;scrollbar-width:none;position:relative;z-index:3}.at:empty{display:none}
+.at span{background:var(--card);backdrop-filter:blur(12px);border-radius:12px;padding:6px 6px 6px 11px;font-size:12.5px;display:flex;gap:6px;align-items:center;white-space:nowrap}
+.at i{display:grid;place-items:center;opacity:.6;cursor:pointer;padding:2px}
+.em{pointer-events:none}.em .chp{pointer-events:auto}
+.wg{z-index:4;gap:8px;transition:transform .3s var(--ease),opacity .22s}.wg b{font-size:18px}.wg .dl{font-size:22px;width:26px}.wg svg{width:28px;height:28px}
+.wg.ed{outline:0;padding:9px 12px;background:var(--card);backdrop-filter:blur(10px);border-radius:16px;touch-action:none;cursor:grab;animation:wob .45s ease-in-out infinite alternate}
+@keyframes wob{from{rotate:-.7deg}to{rotate:.7deg}}
+.wg.drag{animation:none;scale:1.07;box-shadow:0 16px 44px rgba(0,0,0,.4);z-index:8;transition:none}
+.wg.gone{opacity:0;transform:scale(.3)}
+.wg.pop{animation:pop .45s var(--ease)}@keyframes pop{from{opacity:0;transform:scale(.3)}}
+.wx,.wz{top:-11px;width:24px;height:24px;scale:calc(1/var(--z));transform-origin:center;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.wx{right:-11px;background:#ff453a;color:#fff}.wz{left:-11px;right:auto}
+.edb .btn{padding:9px 18px}
+/* drawer */
+#sc{background:linear-gradient(90deg,rgba(0,0,0,.6),rgba(0,0,0,.2));backdrop-filter:blur(3px)}
+#dr{width:88%;max-width:350px;background:none;border:0;backdrop-filter:none;padding:16px 0 14px;display:flex;flex-direction:column;overflow:visible}
+#dr:before{content:"";position:absolute;inset:0;z-index:-1;background:rgba(var(--dk),.95);backdrop-filter:blur(28px);-webkit-mask-image:linear-gradient(90deg,#000 60%,transparent);mask-image:linear-gradient(90deg,#000 60%,transparent)}
+.dm{flex:1;overflow-y:auto;padding:0 15% 0 14px;scrollbar-width:none}
+.dacc{display:flex;align-items:center;gap:10px;margin:8px 15% 0 14px;padding:9px 10px;border-radius:18px;background:var(--card);cursor:pointer}
+.av{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--g1),var(--g2));display:grid;place-items:center;font:600 14px var(--f);color:#fff;flex:none}
+.an{flex:1;min-width:0}.an b{display:block;font:500 14px var(--f)}.an small{color:var(--mut);font-size:12px}
+.pro{font:600 11.5px var(--f);padding:5px 11px;border-radius:999px;background:var(--fg);color:var(--bg)}
+.nb{background:var(--card)}.dr{padding:11px 12px;border-radius:14px}.dr:active{background:var(--card)}
+/* live */
+.lv{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:26px}
+.orb{width:150px;height:150px;border-radius:50%;background:radial-gradient(circle at 36% 30%,#fff,rgba(255,255,255,.35) 55%,transparent 72%);box-shadow:0 0 90px rgba(255,255,255,.3);animation:br 3.2s ease-in-out infinite}
+.lv.m .orb{opacity:.25;animation:none}@keyframes br{50%{transform:scale(1.16)}}
+.lvt{color:var(--mut);font-size:15px}
+.lvb{display:flex;gap:18px;position:absolute;bottom:34px}.lvb .ib{width:58px;height:58px}.lvb .x{background:#ff453a;color:#fff}
+
+/* ===== v4 ===== */
+.top .ib,.top .sel,.dp .ib{background:none}
+.mu{top:8px}
+.inp input[type=text],input[data-q]{background:transparent}
+/* LIVE-БАБЛ: плашка режима Live с кнопками микрофона и выхода (перетаскивается) */
+.lvp{position:absolute;left:0;right:0;margin:0 auto;width:max-content;top:58px;z-index:7;display:flex;align-items:center;gap:10px;padding:6px 7px 6px 14px;border-radius:999px;background:rgba(var(--dk),.88);backdrop-filter:blur(16px);font-size:13px;font-weight:500;animation:fin .35s var(--ease)}
+.lvp .eqb{height:16px;gap:3px}.lvp .eqb i{width:3px}.lvp .eqb i:nth-child(4){animation-delay:-.45s}
+.lvp u{text-decoration:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;cursor:pointer;background:var(--card)}.lvp u.x{background:#ff453a;color:#fff}.lvp.m u:first-of-type{color:#ff6b6b}
+.wt{position:absolute;left:0;top:calc(100% + 10px);display:flex;gap:2px;padding:3px;border-radius:999px;background:rgba(var(--dk),.92);backdrop-filter:blur(14px);box-shadow:0 6px 20px rgba(0,0,0,.35);scale:calc(1/var(--z));transform-origin:top left}
+.wt i{font:600 12px var(--f);width:30px;height:30px;display:grid;place-items:center;border-radius:50%;color:var(--mut);cursor:pointer}.wt i.on{background:var(--fg);color:var(--bg)}.wt i.d{color:#ff6b6b}
+#dr:before{display:none}
+#dr{width:100%;max-width:none;padding:0;flex-direction:row;pointer-events:none;overflow:hidden}
+.dp{width:min(78%,300px);height:100%;background:rgb(var(--dk));display:flex;flex-direction:column;padding:16px 0 14px;pointer-events:auto}
+.dfade{flex:1;height:100%;background:linear-gradient(90deg,rgba(var(--dk),.8),transparent);backdrop-filter:blur(14px);-webkit-mask-image:linear-gradient(90deg,#000,transparent);mask-image:linear-gradient(90deg,#000,transparent)}
+.dm{flex:1;overflow-y:auto;padding:0 14px;scrollbar-width:none}.dacc{margin:8px 14px 0}
+#sc{background:rgba(0,0,0,.25);backdrop-filter:none}
+.dsep{border:0;height:1px;background:var(--bd);margin:12px 4px}
+.qh{display:flex;align-items:center;justify-content:space-between}.qh i{cursor:pointer;color:var(--mut);padding:6px;display:grid;margin-right:-6px}.qm{margin-left:auto;color:var(--mut);display:grid}
+.pxb{padding:2px 14px 12px}.pxb .row{padding:12px 0 0;border:0}
+.cv2{margin:12px 0}.nd{background:var(--card);border-radius:16px;padding:10px 12px 12px;border-left:3px solid var(--c)}.nd input,.nd select{margin-top:8px;background:rgba(255,255,255,.06)}
+.nh{display:flex;align-items:center;gap:8px;color:var(--c)}.nh b{flex:1;font-size:13px;font-weight:600}.nh i{color:var(--mut);cursor:pointer;display:grid;padding:4px}
+.gp{display:grid;touch-action:none;cursor:grab;padding:4px;margin:-4px}
+.cn{width:2px;height:14px;background:var(--bd);margin:0 auto}
+.pal{display:flex;gap:6px;flex-wrap:wrap}.pc2{touch-action:none;cursor:grab;display:flex;align-items:center;gap:5px;padding:8px 13px;border-radius:999px;background:var(--card);font-size:13px;font-weight:500;border:1px dashed var(--c);user-select:none}
+.nd.ins{box-shadow:0 -4px 0 -1px var(--fg)}.nd.insb{box-shadow:0 4px 0 -1px var(--fg)}
+.ghost{position:fixed;z-index:99;transform:translate(-50%,-130%);padding:8px 14px;border-radius:999px;background:var(--fg);color:var(--bg);font-size:13px;font-weight:500;pointer-events:none}
+.emp{padding:22px;text-align:center;color:var(--mut);border:1px dashed var(--bd);border-radius:16px}
+
+/* ===== v5 ===== */
+[data-th=ocean]{--g1:#0aa5b8;--g2:#1d4ed8}
+[data-bub=s]{--rad:8px}[data-bub=s] .mg{border-radius:8px}[data-dens=c] .row{padding:8px 14px}
+.mg{font-size:var(--fs,15px)}
+.cols{flex-wrap:wrap}
+textarea{width:100%;background:rgba(255,255,255,.06);border:0;color:var(--fg);border-radius:11px;padding:10px 12px;font:400 14px/1.4 var(--f);margin-top:8px;outline:0;resize:vertical}
+/* input row: placeholder on the buttons' centre line */
+.inp{align-items:center}.inp input[type=text]{margin:0;padding:0 4px;height:38px;line-height:38px;background:transparent}
+/* message actions */
+.mw{align-self:flex-start;max-width:84%;display:flex;flex-direction:column;gap:3px;animation:fin .3s var(--ease)}.mw .mg{max-width:100%;animation:none}
+.ma{display:flex;gap:2px;padding-left:2px}
+.ma i{display:flex;align-items:center;gap:4px;height:26px;padding:0 8px;border-radius:9px;color:var(--mut);font:500 11px var(--f);font-style:normal;cursor:pointer;transition:background .2s,color .2s}
+.ma i:active{background:var(--card)}.ma i.on{color:var(--fg);background:var(--card)}
+.ma i.vv{display:none;padding:0 6px;font-size:14px}.ma i.on~.vv{display:flex}
+/* 3D */
+.m3{position:absolute;right:6px;bottom:84px;width:140px;z-index:5;text-align:center;touch-action:none;cursor:grab;animation:fin .4s var(--ease)}
+.m3f{height:170px;display:grid;place-items:end center;perspective:500px}.m3f svg{height:100%;width:auto;animation:sw 4s ease-in-out infinite alternate}
+@keyframes sw{from{transform:rotateY(-28deg)}to{transform:rotateY(28deg)}}
+.m3 b{font:500 12px var(--f);color:var(--mut)}
+.m3x{position:absolute;top:0;right:0;width:24px;height:24px;border-radius:50%;background:var(--card);display:grid;place-items:center;cursor:pointer;z-index:1}
+[data-dgb]{touch-action:none}.lvp,.mu,.mx{cursor:grab}
+/* models grid */
+/* СЕТКА МОДЕЛЕЙ: .mc карточка, .mp превью */
+.mgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.mc{background:var(--card);border-radius:20px;padding:8px;text-align:center;cursor:pointer;outline:2px solid transparent;transition:transform .2s,outline-color .25s}.mc.on{outline-color:var(--fg)}.mc:active{transform:scale(.96)}
+.mc b{display:block;font:500 12px var(--f);margin:8px 0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mp{aspect-ratio:1;border-radius:14px;display:grid;place-items:center;overflow:hidden;background:var(--card);color:var(--mut)}.mp img{width:100%;height:100%;object-fit:cover;display:block}
+/* widgets */
+.wg.wbg{padding:9px 12px;background:var(--card);border-radius:16px}.wg.wbl{backdrop-filter:blur(14px)}.wg.ed:not(.wbl){backdrop-filter:none}
+/* РЕДАКТОР ВИДЖЕТОВ: .wk кнопка «⋯» на виджете; .wtb панель размера S/M/L и корзины (сама выбирает место, чтобы не перекрывать виджеты); .lk блокирует остальной интерфейс */
+.wk{position:absolute;top:-9px;right:-9px;width:22px;height:22px;border-radius:50%;background:var(--fg);color:var(--bg);display:grid;place-items:center;scale:calc(1/var(--z));transform-origin:center;box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer}
+.wtb{position:absolute;z-index:9;display:flex;gap:2px;padding:3px;border-radius:999px;background:rgba(var(--dk),.94);backdrop-filter:blur(14px);box-shadow:0 6px 20px rgba(0,0,0,.35);animation:fin .2s var(--ease)}
+.wtb i{font:600 12px var(--f);font-style:normal;width:30px;height:30px;display:grid;place-items:center;border-radius:50%;color:var(--mut);cursor:pointer}.wtb i.on{background:var(--fg);color:var(--bg)}.wtb i.d{color:#ff6b6b}
+.cht.lk .top,.cht.lk .lvp,.cht.lk .mu,.cht.lk .mx,.cht.lk .m3,.cht.lk .em .chp,.cht.lk .msgs{pointer-events:none;opacity:.35;transition:opacity .3s}
+// Слайдер мощности: касание или перетаскивание по треку выбирает один из 6 уровней (точки), заливка и ползунок двигаются анимацией.
+/* tasks / terminal / agent / account */
+/* ЗАДАЧИ / ТЕРМИНАЛ / АГЕНТ / АККАУНТ: .ck чекбокс, .tm терминал, .spn индикатор выполнения */
+.ck{width:22px;height:22px;border-radius:50%;border:1.5px solid var(--mut);display:grid;place-items:center;flex:none;transition:.25s}.ck svg{color:transparent}.ck.on{background:var(--fg);border-color:var(--fg)}.ck.on svg{color:var(--bg)}
+.tdn b{color:var(--mut);text-decoration:line-through}
+.tm{padding:12px;max-height:62vh;overflow:auto;font:12.5px/1.6 ui-monospace,monospace;white-space:pre-wrap}.tl1{color:var(--mut)}
+.tp{display:flex;gap:8px;align-items:center;margin-top:6px}.tp span{color:var(--mut)}.tp input[type=text]{margin:0;padding:6px 0;background:transparent;font:13px ui-monospace,monospace}
+.spn{width:16px;height:16px;border:2px solid var(--bd);border-top-color:var(--fg);border-radius:50%;animation:sp .8s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+.av.big{width:76px;height:76px;font-size:30px;margin:0 auto}
+
+/* ===== v6 ===== */
+.seg.wr{flex-wrap:wrap}.seg.wr u{flex:1 0 30%}
+/* THEME BACKGROUNDS: each theme has its own effect on .fx (pink keeps its waves .wv, purple/green/blue/mono keep soft blobs .bl) */
+[data-th=green]{--bg:#06120d}[data-th=ocean]{--bg:#041622}
+[data-th=ocean] .bl{display:none}
+.fx{position:absolute;inset:0;overflow:hidden}.fx:before,.fx:after{content:"";position:absolute;display:none}
+body.noanim .fx:before,body.noanim .fx:after{animation:none}
+@keyframes tw{from{opacity:.2}to{opacity:.9}}@keyframes au{to{transform:translateX(8%) skewX(-8deg)}}@keyframes dp{to{background-position:11px 11px}}
+
+@keyframes rot{to{transform:rotate(360deg)}}
+/* Фиолет: twinkling stars */
+[data-th=purple] .fx:before{display:block;inset:0;background-image:radial-gradient(1.5px 1.5px at 20% 30%,#fff,transparent),radial-gradient(1px 1px at 70% 20%,#fff,transparent),radial-gradient(1.5px 1.5px at 40% 75%,#fff,transparent),radial-gradient(1px 1px at 85% 60%,#fff,transparent),radial-gradient(1px 1px at 10% 85%,#fff,transparent),radial-gradient(1.5px 1.5px at 60% 50%,#fff,transparent);animation:tw 4s ease-in-out infinite alternate}
+/* Зелень: aurora streaks */
+[data-th=green] .fx:before{display:block;inset:-10% 0 0;background:repeating-linear-gradient(90deg,transparent 0 9%,rgba(15,191,122,.3) 12%,transparent 16% 24%);filter:blur(18px);-webkit-mask-image:linear-gradient(#000,transparent 80%);mask-image:linear-gradient(#000,transparent 80%);animation:au 9s ease-in-out infinite alternate}
+/* Моно: dot grid */
+[data-th=mono] .fx:before{display:block;inset:0;background-image:radial-gradient(rgba(255,255,255,.22) 1px,transparent 1.3px);background-size:22px 22px;-webkit-mask-image:radial-gradient(circle at 50% 55%,#000,transparent 70%);mask-image:radial-gradient(circle at 50% 55%,#000,transparent 70%);animation:dp 6s ease-in-out infinite alternate}
+/* Океан: two layers of rolling waves */
+[data-th=ocean] .fx:before,[data-th=ocean] .fx:after{display:block;left:-50%;width:200%;height:200%;top:74%;border-radius:42%;background:rgba(10,165,184,.28);animation:rot 16s linear infinite}
+[data-th=ocean] .fx:after{top:78%;background:rgba(29,78,216,.3);animation-duration:23s;animation-direction:reverse}
+/* ACTION ROW under the input bubble: TTS / STT / 3D (STT and 3D are stubs) */
+.qa{display:flex;gap:6px;padding:0 4px;margin:-2px 0 6px;position:relative;z-index:3}
+.qa i{display:flex;align-items:center;gap:5px;height:28px;padding:0 11px;border-radius:999px;background:var(--card);color:var(--mut);font:500 11.5px var(--f);font-style:normal;cursor:pointer;transition:transform .15s,color .2s}
+.qa i:active{transform:scale(.94)}.qa i.on{color:var(--fg)}.qa i.vv{display:none;padding:0 10px;font-size:15px}.qa i.on~.vv{display:flex}
+
+/* ABOUT: .abh шапка-визитка, .lgo логотип, .fg сетка карточек, .ft возможность, .lt карточка-ссылка, .ic иконка в круге, .sup поддержка, .ftr подвал */
+.abh{padding:26px 16px 20px;text-align:center}.abh h2{font:700 25px var(--fh);margin:16px 0 6px;letter-spacing:-.5px}.abh p{margin:0 auto;max-width:280px;color:var(--mut);font-size:14px;line-height:1.45}
+.lgo{width:84px;height:84px;border-radius:28px;margin:0 auto;display:grid;place-items:center;font:700 36px var(--fh);color:#fff;background:linear-gradient(135deg,var(--g1),var(--g2));box-shadow:0 14px 44px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.35)}
+.abp{display:flex;gap:6px;justify-content:center;margin:14px 0}.abb{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.fg{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.ft,.lt{background:var(--card);border-radius:18px;padding:14px;backdrop-filter:blur(14px);min-width:0}
+.ft b,.lt b{display:block;font:600 13.5px var(--f);margin:10px 0 3px}
+.ft small,.lt small{display:block;color:var(--mut);font-size:12px;line-height:1.4}.lt small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ic{width:36px;height:36px;border-radius:12px;background:var(--bd);display:grid;place-items:center;flex:none}
+.lt{cursor:pointer;transition:transform .15s,background .25s}.lt:active{transform:scale(.97)}.lt.em0 small{opacity:.55}
+.lt input[type=text]{margin-top:6px;padding:8px 10px;font-size:13px}
+.sup{display:flex;align-items:center;gap:12px;padding:14px;margin-top:16px}.sup>div{flex:1;min-width:0}.sup b{display:block;font-size:14px}.sup small{display:block;color:var(--mut);font-size:12px;margin-top:2px;line-height:1.4}.sup .ic{background:rgba(255,90,120,.18);color:#ff5a78}
+.ftr{text-align:center;color:var(--mut);font-size:12px;line-height:1.7;margin:22px 0 6px}
+/* ===== ВИДЖЕТ «УСИЛИЕ» (режим рассуждений): стили, все классы с префиксом ef- ===== */
+.ef {
+    --fill-end: #b0609a;
+    --label-dim: var(--mut);
+    --label-main: var(--fg);
+    --galaxy-blue: #8ecbff;
+  }.ef {
+    position: relative;
+    width: 270px;
+    box-sizing: border-box;
+    padding: 4px 2px;
+    color: var(--label-main);
+    user-select: none;
+    -webkit-user-select: none;
+  }.ef .ef-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 22px;
+  }.ef .ef-title { display: flex; align-items: baseline; gap: 9px; font-size: 16px; }.ef .ef-title .ef-k { color: var(--label-dim); }.ef .ef-title .ef-v {
+    display: inline-block;
+    color: var(--label-main);
+    transition: opacity .16s ease, filter .16s ease, transform .16s ease, color .5s ease;
+  }.ef .ef-title .ef-v.ef-out { opacity: 0; filter: blur(5px); transform: translateY(-3px); }.ef .ef-title .ef-v.ef-in { opacity: 0; filter: blur(5px); transform: translateY(3px); transition: none; }.ef.ef-galaxy .ef-title .ef-v { color: var(--galaxy-blue); }.ef .ef-help { width: 18px; height: 18px; color: var(--label-dim); }.ef .ef-ends {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 20px;
+    font-size: 14px;
+    color: var(--label-dim);
+  }.ef .ef-trk { position: relative; margin-top: 12px; height: 32px; touch-action: none; cursor: pointer; }.ef .ef-trk::before { content: ''; position: absolute; inset: -12px -8px; }.ef .ef-trk.ef-drag .ef-thumb, .ef .ef-trk.ef-drag .ef-fill { transition-duration: .12s; }.ef .ef-track {
+    position: absolute; inset: 0;
+    border-radius: 10px;
+    background: var(--bd);
+    overflow: hidden;
+  }.ef .ef-fill {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    width: calc(var(--p, 0) * 100%);
+    background: linear-gradient(90deg, rgba(110,55,90,.35) 0%, rgba(150,80,130,.7) 55%, var(--fill-end) 100%);
+    transition: width .45s cubic-bezier(.3,.9,.3,1), --fill-end .45s ease, opacity .5s ease;
+  }.ef.ef-galaxy .ef-fill { opacity: 0; }.ef .ef-ticks { position: absolute; inset: 0; pointer-events: none; }.ef .ef-tick {
+    position: absolute; top: 50%;
+    width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+    border-radius: 50%;
+    background: rgba(255,255,255,.28);
+    transition: opacity .4s ease;
+  }.ef .ef-tick.ef-rec { width: 4px; height: 14px; margin: -7px 0 0 -2px; border-radius: 2px; background: rgba(255,255,255,.34); }.ef.ef-galaxy .ef-tick { opacity: .25; }.ef canvas.ef-galaxy-cv {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    border-radius: 10px;
+    opacity: 0;
+    transition: opacity .35s ease;
+  }.ef.ef-galaxy canvas.ef-galaxy-cv { opacity: 1; }.ef .ef-thumb {
+    position: absolute; top: 50%;
+    left: calc(var(--p, 0) * 100%);
+    width: 34px; height: 34px;
+    margin: -17px 0 0 -17px;
+    transition: left .45s cubic-bezier(.3,.9,.3,1), transform .3s ease;
+    z-index: 3;
+    will-change: left;
+  }.ef .ef-thumb svg.ef-icon { position: relative; width: 100%; height: 100%; overflow: visible; z-index: 2;
+    filter: drop-shadow(0 0 5px rgba(255,90,170,.55));
+    transition: filter 1.4s ease;
+  }.ef.ef-galaxy .ef-thumb svg.ef-icon { filter: drop-shadow(0 0 3px rgba(130,110,255,.5)); }.ef.ef-galaxy.ef-burst .ef-thumb svg.ef-icon { filter: drop-shadow(0 0 9px rgba(130,110,255,.95)); transition-duration: .3s; }.ef .ef-thumb.ef-bump { transform: scale(1.14); }.ef .ef-star-fill { fill: #ff8fc8; transition: fill .5s ease; }.ef .ef-star-stroke { stroke: #8a1f55; transition: stroke .5s ease; }.ef.ef-galaxy .ef-star-fill { fill: url(#gGalaxy); }.ef.ef-galaxy .ef-star-stroke { stroke: #2a1a9a; }.ef .ef-sparks { opacity: 0; transition: opacity .5s ease; }.ef.ef-galaxy .ef-sparks { opacity: 1; }.ef .ef-sparks circle { animation: efTwinkle 1.4s ease-in-out infinite; }.ef .ef-sparks circle:nth-child(2) { animation-delay: .35s; }.ef .ef-sparks circle:nth-child(3) { animation-delay: .7s; }.ef .ef-sparks circle:nth-child(4) { animation-delay: 1.05s; }.ef .ef-halo {
+    position: absolute; left: 50%; top: 50%;
+    width: 78px; height: 78px; margin: -39px 0 0 -39px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(140,110,255,.65) 0%, rgba(120,90,255,.28) 40%, rgba(120,90,255,0) 70%);
+    opacity: 0; transform: scale(.6);
+    transition: opacity 1.6s ease, transform 1.6s ease;
+    z-index: 1;
+  }.ef.ef-galaxy .ef-halo { opacity: .2; transform: scale(.75); }.ef.ef-galaxy.ef-burst .ef-halo { opacity: 1; transform: scale(var(--b, 1)); transition-duration: .35s; animation: efPulse .8s ease-in-out 2; }.ef .ef-rays {
+    position: absolute; left: 50%; top: 50%;
+    width: 110px; height: 110px; margin: -55px 0 0 -55px;
+    opacity: 0; transform: scale(.5);
+    transition: opacity 1.6s ease, transform 1.6s ease;
+    z-index: 1; pointer-events: none;
+  }.ef.ef-galaxy .ef-rays { opacity: 0; transform: scale(.7); }.ef.ef-galaxy.ef-burst .ef-rays { opacity: 1; transform: scale(var(--b, 1)); transition: opacity .3s ease, transform .6s cubic-bezier(.2,1.2,.3,1); }.ef .ef-rays svg { width: 100%; height: 100%; overflow: visible; animation: efSpin 24s linear infinite; }.ef .ef-rays line { stroke-linecap: round; stroke-dasharray: 1.4 3.6; animation: efFlow 1.1s linear infinite, efRayFade 2.4s ease-in-out infinite; }.ef .ef-rays line:nth-child(odd) { animation-delay: 0s, .6s; }.ef .ef-rays line:nth-child(3n) { animation-duration: 1.5s, 3s; }.ef .ef-foot { display: flex; align-items: center; justify-content: space-between; height: 24px; margin-top: 6px; }.ef .ef-rec-label { margin-left: 20px; font-size: 14px; color: var(--label-dim); }.ef .ef-chips { display: flex; gap: 6px; opacity: 0; pointer-events: none; transition: opacity .35s ease; }.ef.ef-galaxy .ef-chips { opacity: 1; pointer-events: auto; }.ef .ef-chip {
+    font: inherit; font-size: 12.5px; line-height: 1;
+    padding: 5px 9px; border-radius: 999px;
+    color: var(--label-dim); background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.12);
+    cursor: pointer; transition: all .25s ease;
+  }.ef .ef-chip.ef-on { color: #fff; background: rgba(120,100,255,.4); border-color: rgba(160,140,255,.8); box-shadow: 0 0 10px rgba(120,100,255,.45); }
+
+  
+  @keyframes efTwinkle { 0%,100% { opacity: .25; } 50% { opacity: 1; } }
+  @keyframes efPulse   { 0%,100% { transform: scale(1); opacity: .9; } 50% { transform: scale(1.18); opacity: 1; } }
+  @keyframes efSpin    { to { transform: rotate(360deg); } }
+  @keyframes efFlow    { to { stroke-dashoffset: -10; } }
+  @keyframes efRayFade { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ef-rays svg, .ef-rays line, .ef-halo, .ef-sparks circle { animation: none !important; }
+  }
+
+/* интеграция в .wg: фон и блюр даёт обёртка (общий «Стиль виджетов»: .wbg / .wbl), у карточки своего фона нет.
+   Размер: масштаб S/M/L уменьшен в .625 раза — прежний размер «S» теперь у «L». */
+.wg.ef-wg{transform:scale(calc(var(--z)*.625))}.wg.ef-wg.gone{transform:scale(.2)}
+.wg .ef,.wg .ef *{font-family:var(--f)}.wg .ef b,.wg .ef small{font:inherit;display:inline}
+</style></head>
+<body>
+<div id="app">
+<!-- ФОН: .bl — размытые пятна, .wv — волны (тема «Роза»), .fx — уникальный эффект каждой темы -->
+ <div class="bg"><div class="bl b1"></div><div class="bl b2"></div><div class="fx"></div><svg class="wv" id="wv" viewBox="0 0 1000 200" preserveAspectRatio="none"></svg></div>
+<!-- #v — сюда рисуется текущий экран (VIEW[...]); нативно: NavHost / Activity-экран -->
+ <div class="scr" id="v"></div>
+<!-- #sc — затемнение за боковой панелью, #dr — боковая панель (drawer) -->
+ <div id="sc" data-dc></div><aside id="dr"></aside>
+<!-- #sh — нижняя шторка (редактор команды, «Добавить виджет», «Стиль виджетов», вложения) -->
+ <div class="shw" id="sh"><div class="pn" id="pn"></div></div>
+<!-- #toast — короткое уведомление снизу (Toast/Snackbar); #fl — выбор файла-вложения; #fa — выбор аватара -->
+ <div id="toast"></div><input type="file" id="fl" multiple hidden><input type="file" id="fa" accept="image/*" hidden>
+</div>
+<script>
+/* ===== DATA ===== */
+// D — настройки по умолчанию. theme/fx/glow — тема и фон; vol/duck/tts/voice — озвучка; listen/wake/mode — голосовое управление;
+// pw — «Усилие» ИИ (0..5), pwm — множитель на уровне Ultra (1/5/10); wBlur/wBg — стиль виджетов; pos — запомненные позиции бабблов.
+// В приложении: DataStore/SharedPreferences с теми же ключами.
+const D={theme:'purple',fx:true,glow:true,vol:80,duck:true,tts:true,voice:'s',listen:false,wake:'Mia, Мия, Миа, Мию',mode:'a',mic:false,voiceOnly:false,show3d:false,rmode:'b',pw:1,pwm:1,nick:'',qp:['cmds','widgets','pers','tasks','agent','term'],sel:'auto',
+model:'',lightC:'#ffffff',bright:100,hair:'#ffffff',scale:100,fps:120,preset:'std',ovW:160,ovH:320,ovOp:100,lock:false,snap:false,phys:true,frame:false,btns:true,bub:'r',dens:'n',fs:15,bgi:100,greet:true,chips:true,haptic:true,lang:'ru',wBlur:true,wBg:false,sync:true,backup:false,email:'',auth:false,agWeb:true,agFiles:false,agApps:false,agConf:true,pOv:true,pMic:true,pCon:true,pNot:true,pAcc:false,pBt:false,ui:'ru',ab:{tg:'',web:'',gh:'',mail:'',chat:'',donate:'',priv:'',terms:'',dev:''}};
+// PV — провайдеры ИИ: id, название, модель по умолчанию, ключ (k), закреплён ли в списке чата (pin), подпись поля (kl). Ключи хранить в Keystore.
+const PV=[{id:'or',n:'OpenRouter',m:'openai/gpt-4o-mini',k:'',pin:1,kl:'API-ключ'},{id:'oa',n:'OpenAI',m:'gpt-4o',k:'',pin:1,kl:'API-ключ'},{id:'gm',n:'Google Gemini',m:'gemini-2.5-flash',k:'',pin:0,kl:'API-ключ'},{id:'lc',n:'Локальная модель',m:'llama3.2',k:'',pin:0,kl:'Адрес сервера'},{id:'an',n:'Anthropic',m:'claude-sonnet-4-6',k:'',pin:0,kl:'API-ключ'},{id:'ds',n:'DeepSeek',m:'deepseek-chat',k:'',pin:0,kl:'API-ключ'},{id:'mi',n:'Mistral AI',m:'mistral-large-latest',k:'',pin:0,kl:'API-ключ'},{id:'gq',n:'Groq',m:'llama-3.3-70b-versatile',k:'',pin:0,kl:'API-ключ'},{id:'xa',n:'xAI',m:'grok-3',k:'',pin:0,kl:'API-ключ'},{id:'pp',n:'Perplexity',m:'sonar',k:'',pin:0,kl:'API-ключ'},{id:'tg',n:'Together AI',m:'meta-llama/Llama-3.3-70B-Instruct-Turbo',k:'',pin:0,kl:'API-ключ'},{id:'co',n:'Cohere',m:'command-r-plus',k:'',pin:0,kl:'API-ключ'},{id:'ol',n:'Ollama',m:'llama3.2',k:'',pin:0,kl:'Адрес сервера'},{id:'lm',n:'LM Studio',m:'local-model',k:'',pin:0,kl:'Адрес сервера'}];
+// WD — виджеты на главном экране: id, позиция x/y в % экрана, z — размер (0=S, 1=M, 2=L).
+const WD=[{id:'weather',x:6,y:10,z:0},{id:'rate',x:6,y:15.5,z:0},{id:'stats',x:67,y:10,z:0}];
+// WN — названия виджетов для окна «Добавить».
+const WN={weather:'Погода',rate:'Курс USD / RUB',stats:'Нагрузка устройства',clock:'Время',tok:'Токены и лимиты',pw:'Мощность ИИ'};
+// FB — ответ по умолчанию, если ИИ не ответил.
+const FB='Не получилось получить ответ';
+// CM — стартовые команды. Поля: n — название, a — действие, t — триггеры (массив фраз), c — условия, anim — анимация, tts/fb — озвучка и фраза, on — включена.
+const CM=[['ai_query','ai','скажи, расскажи, опиши, придумай, объясни, сколько, посчитай, когда, где, кто'],['youtube_query','yt','на ютубе, на ютуб, в ютубе, в ютуб, на ютю'],['google_search','g','загугли, поищи, вбей в поисковик, найди'],['write_to_text','type','напечатай, напиши, введи, ввести'],['greeting','hi','привет, ты тут, ты меня слышишь, спишь'],['media_play_pause','media','пауза, поставь на паузу, продолжи музыку, включи музыку'],['media_next','media','следующий трек, следующая песня, переключи трек'],['media_previous','media','предыдущий трек, предыдущая песня, прошлый трек'],['dance','anim','танцуй, станцуй, потанцуй']].map(([n,a,t])=>({n,a,t:t.split(', '),p:'',tts:true,anim:'rand',fb:FB,on:true}));
+// ACT — действия для блока «Действие» в редакторе команды.
+const ACT=[['yt','YouTube поиск'],['g','Google поиск'],['ai','Спросить у ИИ (API)'],['type','Напечатать текст'],['hi','Приветствие / отклик'],['url','Открыть ссылку'],['app','Запустить приложение'],['say','Просто ответить фразой'],['media','Управление медиа'],['model','Сменить модель'],['anim','Анимация Mia AI']];
+// ANM — анимации персонажа для блока «Анимация».
+const ANM=[['rand','Случайная реакция'],...[1,2,3,4,5,6,7].map(i=>['a'+i,'Animation'+i]),['d','Dance'],['d2','Dance2'],['d3','Dance3'],['fd','Fast dance']];
+// PRE — пресеты размера оверлея [ширина, высота].
+const PRE={std:[160,320],cmp:[120,220],big:[220,440],full:[260,560]};
+// LG — логи: [время, источник, текст, категория]; LF — выбранный фильтр.
+let LG=[],LF='Все';
+// P — SVG-пути иконок (сетка 24×24). В приложении заменяются на векторные ресурсы.
+const P={plane:'M22 2L11 13M22 2l-7 20-4-9-9-4z',globe:'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',code:'M16 18l6-6-6-6M8 6l-6 6 6 6',mail:'M4 5h16v14H4zM4 6l8 7 8-7',heart:'M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.5A4 4 0 0 1 19 10c0 5.6-7 10-7 10z',share:'M4 12v7h16v-7M12 3v12M7 8l5-5 5 5',users:'M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM22 20v-2a4 4 0 0 0-3-3.9M16 3.1a3.5 3.5 0 0 1 0 6.8',user:'M20 21a8 8 0 0 0-16 0M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',vol:'M11 5L6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13',stop:'M7 7h10v10H7z',dots:'M5 12h.01M12 12h.01M19 12h.01',menu:'M4 7h16M4 12h16M4 17h16',cmd:'M4 17l6-6-6-6M12 19h8',set:'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6',back:'M15 18l-6-6 6-6',chev:'M9 6l6 6-6 6',chevd:'M6 9l6 6 6-6',play:'M7 4l13 8-13 8z',pause:'M8 4v16M16 4v16',prev:'M19 5v14M16 12L6 5v14z',next:'M5 5v14M8 12l10-7v14z',mic:'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',send:'M12 19V5M5 12l7-7 7 7',plus:'M12 5v14M5 12h14',search:'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5',cloud:'M17.5 19a4.5 4.5 0 0 0 0-9 6 6 0 0 0-11.7 1.5A4 4 0 0 0 6.5 19z',edit:'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',x:'M6 6l12 12M18 6L6 18',grid:'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',cube:'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5',shield:'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',music:'M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',chk:'M5 12l5 5 9-10',rs:'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',wave:'M4 10v4M8 6v12M12 3v18M16 8v8M20 11v2',file:'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5',img:'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9h.01',trash:'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',compose:'M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M18.4 2.6a2 2 0 0 1 2.9 2.9L12 14.8 8 16l1.2-4z'};
+// I(имя,размер,заливка) — возвращает SVG-иконку.
+const I=(n,s=20,f)=>`<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="${f?'currentColor':'none'}" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${P[n]}"/></svg>`;
+// QP — пункты «Быстрой панели» бокового меню: [иконка, название, переход].
+const QP={cmds:['cmd','Команды','data-nv="cmds"'],widgets:['grid','Виджеты','data-nv="widgets"'],pers:['set','Персонализация','data-nv="pers"'],tasks:['chk','Задачи','data-nv="tasks"'],agent:['cube','Агент','data-nv="agent"'],term:['cmd','Терминал','data-nv="term"']};
+// esc — безопасная подстановка значения в атрибут.
+const esc=v=>String(v==null?'':v).replace(/"/g,'&quot;');
+/* ===== BRIDGE ===== */
+// MiaAPI — единственная точка связи с приложением. Если window.Mia есть (мы внутри WebView
+// Android-приложения) — зовём нативный мост. Если нет (открыли файл в обычном браузере для
+// теста вёрстки) — работаем на локальных данных, как раньше.
+/* @BRIDGE id=settings.all | who=загрузка экрана | when=при старте | out={...все поля S} | note=вернуть сохранённые настройки (DataStore) */
+/* @BRIDGE id=settings.set | who=sv() | when=после любого изменения настроек | in={...все поля S} | note=сохранить настройки (DataStore) */
+/* @BRIDGE id=chat.send | who=send(t) | when=отправка сообщения в чат | in={text,attachments:[{n,u}]} | note=запрос к выбранному провайдеру ИИ, вернуть текст ответа */
+/* @BRIDGE id=voice.stt | who=кнопка STT (data-stt) | when=нажатие | out={text} | note=распознавание речи, вернуть распознанный текст */
+/* @BRIDGE id=scene.show | who=кнопка 3D (data-3d) | when=нажатие | note=показать 3D-сцену/модель персонажа */
+const MiaAPI={
+  native:!!(window.Mia&&window.Mia.call),
+  call(id,args){try{return this.native?JSON.parse(window.Mia.call(id,JSON.stringify(args||{}))||'{}'):null}catch(e){return null}},
+  // go(id,args) — то же, но без моста честно сообщает «нет связи» и возвращает null (ничего не имитируем)
+  go(id,args){if(!this.native){toast('Нет связи с приложением: '+id);return null}return this.call(id,args)}
+};
+/* ===== STATE ===== */
+// S — текущее состояние и настройки (грузится из нативного моста DataStore, иначе из localStorage для теста в браузере).
+let S;try{const nativeS=MiaAPI.native?MiaAPI.call('settings.all'):null;S={...D,...(nativeS||JSON.parse(localStorage.mia3||'{}'))}}catch(e){S={...D}}
+S.cmds=S.cmds||JSON.parse(JSON.stringify(CM));S.provs=S.provs||JSON.parse(JSON.stringify(PV));S.wd=S.wd||JSON.parse(JSON.stringify(WD));
+PV.forEach(p=>{if(!S.provs.some(x=>x.id==p.id))S.provs.push({...p})});
+S.pos=S.pos||{};S.ab={...D.ab,...(S.ab||{})};if(!['purple','green','pink','mono','ocean'].includes(S.theme))S.theme='purple';S.ml=S.ml||[];S.tasks=S.tasks||[];
+// sv() — сохранить S.
+const sv=()=>{if(MiaAPI.native)MiaAPI.call('settings.set',S);else try{localStorage.mia3=JSON.stringify(S)}catch(e){}};
+const $=q=>document.querySelector(q),V=$('#v');
+// UI-состояние: st — стек экранов; M — сообщения [роль, текст]; MU — бабл музыки (0 нет, 1 свёрнут, 2 раскрыт); PL — музыка играет;
+// ED — режим редактора виджетов; MD — список провайдеров открыт; DR — боковая панель открыта; LV — режим Live; LM — микрофон Live выключен;
+// RC — идёт запись голоса в поле; QE — правка быстрой панели; PX — раскрытый провайдер; E/EI — редактируемая команда и её индекс.
+let st=['chat'],M=[],MU=0,PL=false,ED=false,MD=false,DR=false,QF='',E,EI,DG,LP,LS,AT=[],LM=0,RC=0,NW='',LV=0,PX=-1,QE=0,ND;
+const cur=()=>st[st.length-1];
+// Данные ПРИХОДЯТ из приложения (по умолчанию пусто): ACC — аккаунт (account.info); WX — виджеты (widgets.data); MS — плеер (onMediaState); CH — список чатов (chats.list).
+let ACC={},WX={},MS={title:'',artist:'',cover:'',playing:false},CH=[];
+const vv=(x,u='')=>x==null||x===''?'—':x+u;            // значение или «—», если приложение не прислало
+const pc=(a,b)=>b?Math.min(100,Math.round(a/b*100)):0;  // процент для полосок
+const ua=k=>vv((ACC.usage||{})[k]);                      // поле использования аккаунта
+const rsoft=()=>{const i=$('#ci');if(!(i&&i.value))R()}; // перерисовка по данным от приложения, не стирая набираемый текст
+// accSet(r) — применить ответ приложения об аккаунте {auth,nick,email,avatar,plan,usage}
+function accSet(r){if(!r)return;ACC=r;S.auth=!!r.auth;S.nick=r.nick||'';S.email=r.email||'';S.avatar=r.avatar||'';sv()}
+// wload() — запросить данные виджетов у приложения
+function wload(){const d=MiaAPI.call('widgets.data');if(d)WX=d}
+// mload() — запросить список VRM-моделей с превью у приложения
+function mload(){const r=MiaAPI.call('models.list');if(r&&r.models){S.ml=r.models;if(S.model&&!r.models.some(m=>m.n==S.model))S.model=''}}
+// chload() — запросить список чатов для боковой панели
+function chload(){const r=MiaAPI.call('chats.list');if(r&&r.chats)CH=r.chats}
+// Доп. состояние: PQ — поиск провайдеров; TL — строки терминала; SW — выбранный виджет в редакторе; SP — индекс озвучиваемого сообщения (-1 нет);
+// TK — токен озвучки; AG — состояние агента; DBS — время последнего перетаскивания (чтобы не засчитать клик).
+let PQ='',TL=[],SW='',SP=-1,TK=0,AG={goal:'',run:0,steps:[]},DBS=0,AE=0;
+// at() — рисует вложения над полем ввода.
+function at(){const e=$('#at');if(e)e.innerHTML=AT.map((n,i)=>`<span>${hx(n.n)}<i data-ad="${i}">${I('x',12)}</i></span>`).join('')}
+// upd() — переключает кнопки: микрофон/Live ↔ «отправить», когда в поле есть текст.
+function upd(){const i=$('.inp'),c=$('#ci');if(i)i.classList.toggle('hv',!!((c&&c.value.trim())||AT.length))}
+// toast(текст) — короткое уведомление снизу.
+function toast(t){const e=$('#toast');e.textContent=trs(t);e.classList.add('o');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('o'),1800)}
+/* ===== BUILDERS ===== */
+// row(заголовок, описание, правая часть, атрибут, показать описание) — строка списка.
+const row=(t,d,r,a='',k)=>`<div class="row" ${a}><div><b>${t}</b>${d&&k?`<small>${d}</small>`:''}</div>${r||''}</div>`;
+// tg(ключ) — переключатель для настройки S[ключ].
+const tg=k=>`<i class="tg ${S[k]?'on':''}"></i>`;
+// Фабрики пунктов схемы настроек: nav — переход на экран, tog — переключатель, sld — ползунок, seg — сегменты, col — выбор цвета, inp — поле, btn — кнопка, inf — строка-информация, th — (не используется).
+const nav=(t,d,to)=>({k:'nav',t,d,to}),tog=(key,t,d)=>({k:'tog',key,t,d}),sld=(key,t,min,max,u)=>({k:'sld',key,t,min,max,u}),seg=(key,t,o)=>({k:'seg',key,t,o});
+const col=(key,t,o)=>({k:'col',key,t,o}),inp=(key,t,ph)=>({k:'in',key,t,ph}),btn=(id,t,c)=>({k:'btn',id,t,c}),inf=(t,d,v,ok)=>({k:'info',t,d,v,ok}),th=(key,t)=>({k:'th',key,t});
+// item(пункт) — рисует пункт схемы SC по его типу.
+function item(o){
+ if(o.k=='nav')return row(o.t,o.d,I('chev',18),`data-go="${o.to}"`,1);
+ if(o.k=='tog')return row(o.t,o.d,tg(o.key),`data-t="${o.key}"`,1);
+ if(o.k=='seg')return `<div class="blk"><b>${o.t}</b><div class="seg ${o.o.length>4?'wr':''}">${o.o.map(([v,l])=>`<u class="${S[o.key]==v?'on':''}" data-s="${o.key}" data-v="${v}">${l}</u>`).join('')}</div></div>`;
+ if(o.k=='sld')return `<div class="blk"><div class="sh"><b>${o.t}</b><em>${S[o.key]}${o.u}</em></div><input type="range" min="${o.min}" max="${o.max}" value="${S[o.key]}" data-r="${o.key}" data-u="${o.u}"></div>`;
+ if(o.k=='col')return `<div class="blk"><b>${o.t}</b><div class="cols">${o.o.map(c=>`<i class="${S[o.key]==c?'on':''}" style="background:${c}" data-c="${c}" data-k="${o.key}"></i>`).join('')}</div></div>`;
+ if(o.k=='in')return `<div class="blk"><b>${o.t}</b><input type="text" value="${S[o.key]}" placeholder="${o.ph||''}" data-i="${o.key}"></div>`;
+ if(o.k=='th')return `<div class="blk"><b>${o.t}</b><div class="cols">${TH.map(([v,n,c])=>`<i class="${S.theme==v?'on':''}" style="background:${c}" title="${n}" data-s="theme" data-v="${v}"></i>`).join('')}</div></div>`;
+ if(o.k=='btn')return `<div class="blk"><button class="btn full ${o.c||''}" data-b="${o.id}">${o.t}</button></div>`;
+ if(o.k=='info')return row(o.t,o.d,`<span class="pill ${o.ok?'ok':''}">${o.v}</span>`,'',1);
+}
+// head(заголовок, правая часть) — шапка вложенного экрана с кнопкой «назад».
+const head=(t,x)=>`<div class="hd"><button class="ib" data-back>${I('back')}</button><h1>${t}</h1>${x||''}</div>`;
+/* ===== SETTINGS SCHEMA ===== */
+// UL — языки интерфейса и ответов [код, название на самом языке]. Чтобы добавить язык: добавить сюда пару и столбец в таблицу ROWS (ниже, блок I18N).
+const UL=[['ru','Русский'],['en','English'],['zh','中文'],['es','Español'],['de','Deutsch']];
+// SC — схема экранов настроек: ключ экрана → заголовок и секции пунктов. Экраны acc, models, ai и др. нарисованы отдельно в VIEW.
+const SC={
+set:{t:'Настройки',s:[['Профиль',[nav('Аккаунт','','acc'),nav('Персонализация','','pers')]],['Ассистент',[seg('rmode','Режим ответа',[['f','Быстро'],['b','Баланс'],['d','Глубоко']]),nav('Провайдеры и ключи','OpenRouter, OpenAI, Gemini, локальные','ai'),nav('Голос и звук','Озвучка, вейк-слова','voice'),nav('Модели и сцена','3D-модель, свет','models')]],['Система',[nav('Оверлей','Размер, прозрачность, прилипание','overlay'),nav('Разрешения','Микрофон, контакты, оверлей','perms'),nav('Для разработчиков','Логи','logs'),nav('О приложении','','about')]]]},
+voice:{t:'Голос и звук',s:[['Управление голосом',[tog('listen','Слушать микрофон'),inp('wake','Зови меня','Mia, Мия'),seg('mode','Как слушать',[['a','Имя + команда'],['b','Имя, затем команда']])]],['Озвучка',[tog('tts','Озвучивать ответы'),seg('voice','Голос',[['f','Женский'],['m','Мужской'],['s','Системный']]),sld('vol','Громкость Mia AI',0,100,'%'),tog('duck','Приглушать музыку при речи')]]]},
+models:{t:'Модели и сцена',s:[['3D-модель',[tog('show3d','Показывать 3D-модель'),tog('voiceOnly','Только голос'),btn('folder','Папка с моделями'),btn('refresh','Обновить список')]],['Сцена',[nav('Свет и модель','Цвет, яркость, размер','light'),nav('Оверлей','Плавающее окно','overlay')]]]},
+light:{t:'Свет и модель',s:[['Освещение',[col('lightC','Цвет света',['#ffffff','#ffcfb0','#a8d8ff','#ffb3d1','#b8f5d8']),sld('bright','Яркость света',0,100,'%')]],['Внешний вид',[col('hair','Цвет волос',['#ffffff','#a77bff','#ff8fc0','#7cc8ff','#ffe36e'])]],['Камера',[sld('scale','Размер модели',50,150,'%'),sld('fps','Лимит кадров',15,120,'')]]]},
+overlay:{t:'Оверлей',s:[['Размер',[seg('preset','Пресет',[['cmp','120×220'],['std','160×320'],['big','220×440'],['full','260×560']]),sld('ovW','Ширина',100,300,' dp'),sld('ovH','Высота',160,600,' dp'),sld('ovOp','Прозрачность',20,100,'%')]],['Поведение',[tog('lock','Заблокировать окно'),tog('snap','Прилипание к краю'),tog('phys','Физика при перетаскивании'),tog('frame','Показывать рамку'),tog('btns','Кнопки на оверлее'),btn('resetpos','Сбросить позицию')]]]},
+perms:{t:'Разрешения',s:[['Основные',[tog('pOv','Поверх других окон','Плавающее окно'),tog('pMic','Микрофон','Голосовые команды'),tog('pCon','Контакты','Для «напиши» и «позвони»')]],['Дополнительные',[tog('pNot','Уведомления','Работа в фоне'),tog('pAcc','Спецвозможности','Ввод текста голосом'),tog('pBt','Bluetooth','Микрофон гарнитуры')]]]},
+pers:{t:'Персонализация',s:[['Тема',[seg('theme','Тема оформления',[['purple','Фиолет'],['green','Зелень'],['pink','Роза'],['mono','Моно'],['ocean','Океан']])]],['Оформление',[seg('bub','Форма элементов',[['r','Круглые'],['s','Строгие']]),sld('fs','Размер текста в чате',12,20,' px'),seg('dens','Плотность списков',[['n','Обычная'],['c','Компактная']])]],['Фон',[tog('fx','Фоновые эффекты'),tog('glow','Анимация фона'),sld('bgi','Яркость фона',20,100,'%')]],['Главный экран',[tog('greet','Приветствие'),tog('chips','Быстрые подсказки')]],['Отклик',[tog('haptic','Вибро-отклик','Короткая вибрация при нажатии'),]],['Язык',[seg('ui','Язык интерфейса',UL),seg('lang','Язык ответов',[['auto','Авто'],...UL])]]]},
+acc:{t:'Аккаунт',s:[['Профиль',[inp('nick','Ник','Ваш ник'),btn('avatar','Изменить аватар')]],['Доступ',[btn('login','Войти в аккаунт'),btn('logout','Выйти','red')]]]}};
+// gen(id) — строит экран настроек из схемы SC.
+function gen(id){const c=SC[id];return head(c.t)+c.s.map(([h,its])=>`<h6>${h}</h6><div class="card">${its.map(item).join('')}</div>`).join('')}
+/* ===== VIEWS ===== */
+// pvn() — название выбранного провайдера для кнопки в шапке чата.
+const pvn=()=>S.sel=='auto'?'Авто':(S.provs.find(p=>p.id==S.sel)||{n:'Авто'}).n;
+// wdg(w) — рисует один виджет (погода, курс, нагрузка, токены, мощность, время). В режиме редактора добавляет кнопку «⋯».
+function wdg(w){
+ const b={tok:`<div class="bars" style="width:132px">${(k=>[['Токены',k.used,k.limit],['Запросы',k.req,k.reqLimit]])(WX.tok||{}).map(([n,a,b])=>`<div><span>${n}<b>${vv(a)} / ${vv(b)}</b></span><i><u style="width:${pc(a,b)}%"></u></i></div>`).join('')}</div>`,pw:efHTML(),weather:`${I('cloud',32)}<div><b>${vv((WX.weather||{}).t,'°C')}</b><small>${hx((WX.weather||{}).d||'')}</small></div>`,rate:`<span class="dl">$</span><div><small>USD / RUB</small><b>${vv((WX.rate||{}).v,' ₽')} <s>${(WX.rate||{}).ch!=null?(WX.rate.ch<0?'▼':'▲')+Math.abs(WX.rate.ch)+'%':''}</s></b></div>`,clock:`<div><b>${new Date().toTimeString().slice(0,5)}</b><small>${new Date().toLocaleDateString(LOC(),{weekday:'short',day:'numeric',month:'short'})}</small></div>`,
+ stats:`<div class="bars">${(k=>[['ОЗУ',k.ram,'%'],['ЦП',k.cpu,'%'],['Темп',k.temp,'°C']])(WX.stats||{}).map(([n,v,u])=>`<div><span>${n}<b>${vv(v,u)}</b></span><i><u style="width:${v||0}%"></u></i></div>`).join('')}</div>`}[w.id];
+  return `<div class="wg ${w.id=='pw'?'ef-wg':''} ${ED?'ed':''} ${S.wBg?'wbg':''} ${S.wBlur?'wbl':''} ${NW==w.id?'pop':''}" data-w="${w.id}" style="left:${w.x}%;top:${w.y}%;--z:${[.7,.88,1.12][w.z]}">${b}${ED?`<div class="wk" data-wk="${w.id}">${I('dots',13)}</div>`:''}</div>`}
+// music() — бабл музыки: свёрнутый (MU=1) и раскрытый плеер (MU=2). Перетаскивается (data-dgb="mu"). Данные трека приходят из приложения: window.onMediaState({visible,title,artist,cover,playing}).
+function music(){
+ if(!MU)return '';
+ if(MU==1)return `<div class="mu" data-dgb="mu"${bp('mu')} data-mu="2"><div class="eqb ${PL?'':'p'}"><i></i><i></i><i></i></div>${hx(MS.title)}</div>`;
+ return `<div class="mx" data-dgb="mu"${bp('mu')}><div class="m" data-mu="1"><div class="cv" ${MS.cover?`style="background:center/cover url(${esc(MS.cover)})"`:''}></div><div><b>${hx(MS.title)}</b><small>${hx(MS.artist)}</small></div></div><div class="pc"><span data-mc="p">${I('prev',18,1)}</span><span class="pb" data-mc="pl">${I(PL?'pause':'play',16,1)}</span><span data-mc="n">${I('next',18,1)}</span><span data-mc="x">${I('x',16)}</span></div></div>`}
+// dropdown() — список провайдеров над чатом + пункт «Добавить модель».
+function dropdown(){
+ const pins=S.provs.filter(p=>p.pin);
+ return `<div class="mdp">${row('Авто','',S.sel=='auto'?I('chk',18):'','data-sel="auto"')}${pins.map(p=>row(p.n,'',S.sel==p.id?I('chk',18):'',`data-sel="${p.id}"`)).join('')}<hr>${row('Добавить модель','',I('plus',18),'data-go="ai"')}</div>`}
+// VIEW — экраны приложения. Каждый возвращает HTML; в приложении это отдельные экраны.
+const VIEW={
+// chat — ГЛАВНЫЙ ЭКРАН: шапка, виджеты, Live-бабл, сообщения, поле ввода и ряд кнопок TTS / STT / 3D под ним.
+chat(){
+ const em=!M.length;
+ return `<div class="cht ${ED?'lk':''}"><div class="top"><button class="ib" data-open>${I('menu')}</button><span class="tt">Mia AI</span><button class="sel" data-md>${pvn()}${I('chevd',14)}</button></div>
+ ${MD?dropdown():''}${music()}${LV?`<div class="lvp ${LM?'m':''}" data-dgb="lv"${bp('lv')}><div class="eqb ${LM?'p':''}"><i></i><i></i><i></i><i></i></div>Live<u data-lm>${I('mic',15)}</u><u class="x" data-lx>${I('x',14)}</u></div>`:''}
+  ${(em||ED)?S.wd.map(wdg).join(''):''}
+ ${ED&&SW&&S.wd.some(w=>w.id==SW)?`<div class="wtb">${[0,1,2].map(n=>`<i class="${S.wd.find(w=>w.id==SW).z==n?'on':''}" data-wz="${SW}" data-v="${n}">${'SML'[n]}</i>`).join('')}<i class="d" data-wx="${SW}">${I('trash',15)}</i></div>`:''}
+ ${em?`<div class="em"><div class="lg">Mia AI</div>${S.greet?'<div class="sub">С чего начнём?</div>':''}${S.chips?`<div class="chp">${['Включи музыку','Расскажи что-нибудь интересное','Помоги с настройками'].map(t=>`<button class="btn" data-pr="${t}">${t}</button>`).join('')}</div>`:''}</div>`:`<div class="msgs" id="ms">${M.map(([r,t],n)=>`<div class="mg ${r}">${t}</div>`).join('')}</div>`}
+ ${ED?`<div class="edb"><button class="btn" data-wadd>${I('plus',15)}Добавить</button><button class="btn" data-wst>${I('set',15)}Стиль</button><button class="btn act" data-wdone>Готово</button></div>`:`<div class="at" id="at"></div><div class="inp"><button class="ib" data-att>${I('plus',20)}</button><input id="ci" type="text" placeholder="Сообщение"><button class="ib" id="mb" data-mic>${I('mic',18)}</button><button class="ib live" data-live>${I('wave',18)}</button><button class="ib s" data-send>${I('send',18)}</button></div>${qa()}`}</div>`},
+// cmds — список команд с поиском; список строит cList().
+cmds(){return head('Команды',`<button class="ib" data-new>${I('plus')}</button>`)+`<div class="card"><div style="padding:0 14px;display:flex;align-items:center;gap:8px;color:var(--mut)">${I('search',16)}<input type="text" data-q placeholder="Поиск по названию или триггеру" value="${QF}" style="border:0;margin:0;padding:11px 0"></div></div><h6 id="cc"></h6><div class="card" id="cl"></div>`},
+// ai — «Провайдеры и ключи»: поиск, список (pList), кнопка «Свой провайдер».
+ai(){return head('Провайдеры и ключи')+`<div class="card"><div style="padding:0 14px;display:flex;align-items:center;gap:8px;color:var(--mut)">${I('search',16)}<input type="text" data-pq placeholder="Поиск провайдеров" value="${esc(PQ)}" style="border:0;margin:0;padding:11px 0;background:transparent"></div></div><h6 id="pc"></h6><div class="card" id="pl"></div><button class="btn full" style="margin-top:12px" data-b="pcustom">${I('plus',15)}Свой провайдер</button>`},
+// models — «Модели и сцена»: сетка карточек моделей: превью (картинку рендерит движок VRM, приходит в models.list) + название, выбор нажатием, кнопка обновления списка.
+models(){return head('Модели и сцена',`<button class="ib" data-b="refresh">${I('rs',18)}</button>`)+`<h6>Модели · ${S.ml.length}</h6><div class="mgrid">${S.ml.map(m=>`<div class="mc ${S.model==m.n?'on':''}" data-mdl="${esc(m.n)}"><div class="mp">${m.p?`<img src="${esc(m.p)}" alt="">`:I('cube',26)}</div><b>${hx(m.n)}</b></div>`).join('')||'<div class="emp" style="grid-column:1/-1">Моделей нет — укажите папку с VRM</div>'}</div><div class="card" style="margin-top:12px">${row('Папка с моделями','',I('chev',18),'data-b="folder"')}</div><h6>Сцена</h6><div class="card">${[nav('Свет и модель','Цвет, яркость, размер','light'),nav('Оверлей','Плавающее окно','overlay')].map(item).join('')}</div>`},
+// about — «О приложении»: шапка-визитка, описание, возможности, карточки-ссылки (редактируются карандашом), разработчик, что нового, поддержка, информация.
+about(){const A=ABOUT,b=S.ab,
+ lk=(id,i,t,ph)=>AE?`<label class="lt"><span class="ic">${I(i,17)}</span><b>${t}</b><input type="text" data-ab="${id}" value="${esc(b[id])}" placeholder="${ph}"></label>`:`<div class="lt ${b[id]?'':'em0'}" data-lk="${id}"><span class="ic">${I(i,17)}</span><b>${t}</b><small>${b[id]?hx(b[id].replace(/^(https?:\/\/(www\.)?|mailto:)/,'')):'Не указано'}</small></div>`;
+ return head('О приложении',`<button class="ib" data-abe>${I(AE?'chk':'edit',17)}</button>`)
+ +`<div class="card abh"><div class="lgo">✦</div><h2>${A.name}</h2><p>${A.tagline}</p><div class="abp">${A.ver?`<span class="pill">Версия ${hx(A.ver)}</span>`:''}${A.build?`<span class="pill">${hx(A.build)}</span>`:''}</div><div class="abb"><button class="btn act" data-absh>${I('share',15)}Поделиться</button><button class="btn" data-abu>Проверить обновления</button></div></div>`
+ +`<h6>О Mia AI</h6><div class="card"><div class="blk" style="line-height:1.55;font-size:14px">${A.about}</div></div>`
+ +`<h6>Возможности</h6><div class="fg">${A.feat.map(([i,t,d])=>`<div class="ft"><span class="ic">${I(i,18)}</span><b>${t}</b><small>${d}</small></div>`).join('')}</div>`
+ +`<h6>Ссылки</h6><div class="fg">${lk('tg','plane','Telegram-канал','https://t.me/…')}${lk('web','globe','Сайт','https://…')}${lk('gh','code','GitHub','https://github.com/…')}${lk('mail','mail','Поддержка','name@example.com')}${lk('chat','users','Чат сообщества','https://t.me/…')}${lk('donate','heart','Страница поддержки проекта','https://…')}${lk('priv','shield','Политика конфиденциальности','https://…')}${lk('terms','file','Условия использования','https://…')}</div>`
+ +`<h6>Разработчик</h6><div class="card">${AE?`<div class="blk"><b>Разработчик</b><input type="text" data-ab="dev" value="${esc(b.dev)}" placeholder="Имя или команда"></div>`:row('Разработчик',hx(b.dev)||'Не указано','','',1)}</div>`
+ +(A.news.length?`<h6>Что нового${A.ver?' · '+hx(A.ver):''}</h6><div class="card">${A.news.map(c=>`<div class="row" style="cursor:default"><div style="display:flex;gap:10px;align-items:center"><i class="ck on">${I('chk',13)}</i><b style="font-weight:400">${c}</b></div></div>`).join('')}</div>`:'')
+ +`<div class="card sup"><span class="ic">${I('heart',19)}</span><div><b>Поддержать проект</b><small>Если Mia AI вам нравится — поддержите разработку.</small></div><button class="btn act" data-abd>Поддержать</button></div>`
+ +`<h6>Информация</h6><div class="card">${[inf('Версия','',A.ver||'—'),inf('Сборка','',A.build||'—')].map(item).join('')}${row('Лицензии открытого ПО','',I('chev',18),'data-abl')}</div>`
+ +`<p class="ftr">© 2026 Mia AI · Все права защищены<br>Сделано с любовью</p>`},
+// acc — «Аккаунт»: профиль, использование, данные, вход/выход.
+acc(){const av=`<div class="av big" ${S.avatar?`style="background:center/cover url(${S.avatar})"`:''}>${S.avatar?'':(S.nick?hx(S.nick[0].toUpperCase()):I('user',18))}</div>`;
+ return head('Аккаунт')+`<div class="card" style="padding:22px 14px;text-align:center">${av}<div style="font:600 18px var(--f);margin-top:12px">${hx(S.nick||'Гость')}</div><div style="color:var(--mut);font-size:13px;margin-top:2px">${S.auth?(hx(S.email)||'Почта не указана'):'Вы не вошли'}</div><div style="display:flex;gap:8px;justify-content:center;align-items:center;margin-top:14px"><button class="btn" data-b="avatar">Сменить фото</button>${ACC.plan?`<span class="pro" data-pro>${hx(ACC.plan)}</span>`:''}</div></div>
+ <h6>Профиль</h6><div class="card">${[inp('nick','Ник','Ваш ник'),inp('email','Почта','name@example.com')].map(item).join('')}</div>
+ <h6>Использование</h6><div class="card">${[inf('Запросы за месяц','',ua('req')+' / '+ua('reqLimit')),inf('Токены','',ua('tokens')+' / '+ua('tokenLimit')),inf('Тариф','',vv(ACC.plan),!!ACC.plan)].map(item).join('')}</div>
+ <h6>Данные</h6><div class="card">${[tog('sync','Синхронизация чатов','Между устройствами'),tog('backup','Резервная копия','Раз в неделю'),btn('exp','Экспорт данных')].map(item).join('')}</div>
+ <h6>Доступ</h6><div class="card">${(S.auth?[btn('logout','Выйти из аккаунта'),btn('delacc','Сбросить все данные','red')]:[btn('login','Войти в аккаунт')]).map(item).join('')}</div>`},
+// tasks — «Задачи»: добавить, отметить выполненной, удалить.
+tasks(){const T=S.tasks,r=d=>T.map((x,i)=>[x,i]).filter(([x])=>!!x.d==d).map(([x,i])=>`<div class="row ${d?'tdn':''}" data-tk="${i}"><div style="display:flex;gap:12px;align-items:center"><i class="ck ${d?'on':''}">${I('chk',13)}</i><b>${hx(x.t)}</b></div><i class="qm" data-tdel="${i}">${I('x',15)}</i></div>`).join('');
+ const a=r(0),d=r(1);return head('Задачи',`<button class="ib" data-tclr>${I('trash',17)}</button>`)+`<div class="card"><div style="padding:0 6px 0 14px;display:flex;gap:8px;align-items:center"><input type="text" id="tn" placeholder="Новая задача" style="border:0;margin:0;padding:12px 0;background:transparent"><button class="ib" data-tadd>${I('plus',18)}</button></div></div><h6>Активные · ${T.filter(x=>!x.d).length}</h6><div class="card">${a||'<div class="emp" style="border:0">Задач нет — добавьте первую</div>'}</div>${d?`<h6>Готово · ${T.filter(x=>x.d).length}</h6><div class="card">${d}</div>`:''}`},
+// term — «Терминал»: строка ввода и вывод; команды выполняет приложение (trun → terminal.exec).
+term(){return head('Терминал',`<button class="ib" data-tclear>${I('trash',17)}</button>`)+`<div class="card tm"><div id="to">${tout()}</div><div class="tp"><span>›</span><input type="text" id="ti" placeholder="Команда" autocapitalize="off" autocomplete="off"></div></div>`},
+// agent — «Агент»: цель, запуск (agrun → agent.start), возможности агента.
+agent(){const A=AG;return head('Агент')+`<div class="card"><div class="blk"><b>Цель</b><input type="text" id="ag" value="${esc(A.goal)}" placeholder="Например: подготовь план поездки"></div><div class="blk"><button class="btn full ${A.run?'red':'act'}" data-agrun>${A.run?'Остановить':'Запустить агента'}</button></div></div>${A.steps.length?`<h6>Ход выполнения</h6><div class="card">${A.steps.map(([t,st])=>row(t,'',st==2?I('chk',18):st==1?'<i class="spn"></i>':'<span class="pill">ожидает</span>')).join('')}</div>`:''}<h6>Возможности</h6><div class="card">${[tog('agWeb','Поиск в сети'),tog('agFiles','Доступ к файлам'),tog('agApps','Управление приложениями'),tog('agConf','Подтверждать действия')].map(item).join('')}</div>`},
+// logs — «Для разработчиков»: логи с фильтром.
+logs(){const fl=LG.filter(l=>LF=='Все'||l[3]==LF);
+ return head('Логи')+`<div class="tabs">${['Все','VOICE','SCENE','AI','ERROR'].map(f=>`<button class="btn ${f==LF?'act':''}" data-lf="${f}">${f}</button>`).join('')}</div><div class="card" style="margin:12px 0;padding:4px 12px">${fl.map(l=>`<div class="lgr"><i>${l[0]}</i><b>${l[1]}</b><span>${l[2]}</span></div>`).join('')||'<div class="lgr">Пусто</div>'}</div><div style="display:flex;gap:8px"><button class="btn full" data-b="copy">Копировать</button><button class="btn full red" data-b="clear">Очистить</button></div>`}};
+// pList() — рисует список провайдеров с учётом поиска (PQ) и раскрытой карточки (PX).
+function pList(){const q=PQ.toLowerCase(),l=S.provs.map((p,i)=>[p,i]).filter(([p])=>!q||(p.n+' '+p.m).toLowerCase().includes(q));$('#pc').textContent='Провайдеры · '+l.length;
+ $('#pl').innerHTML=l.map(([p,i])=>row(hx(p.n),hx(p.m),`<span style="display:flex;gap:8px;align-items:center"><span class="pill ${p.k?'ok':''}">${p.k?'✓':'—'}</span>${I(PX==i?'chevd':'chev',18)}</span>`,`data-px="${i}"`,1)+(PX==i?`<div class="pxb">${p.custom?`<input type="text" data-pn="${i}" value="${esc(p.n)}" placeholder="Название"><input type="text" data-pu="${i}" value="${esc(p.u||'')}" placeholder="Адрес API (https://…)">`:''}<input type="password" data-pk="${i}" value="${esc(p.k)}" placeholder="${p.kl}"><input type="text" data-pm="${i}" value="${esc(p.m)}" placeholder="Модель">${row('Закрепить в списке','',`<i class="tg ${p.pin?'on':''}"></i>`,`data-pin="${i}"`)}${p.custom?`<button class="btn red full" data-pdel="${i}">Удалить</button>`:''}</div>`:'')).join('')||'<div class="emp" style="border:0">Ничего не найдено</div>';tr($('#app'))}
+// cList() — рисует список команд с учётом поиска (QF).
+function cList(){
+ const q=QF.toLowerCase(),l=S.cmds.map((c,i)=>[c,i]).filter(([c])=>!q||c.n.includes(q)||c.t.join(' ').includes(q));
+ $('#cc').textContent='Команды · '+l.length;
+ $('#cl').innerHTML=l.map(([c,i])=>row(c.n,(c.c&&c.c.length?c.c.length+' усл. · ':'')+c.t.join(', ').slice(0,40)+'…',`<i class="tg ${c.on?'on':''}" data-ct="${i}"></i>`,`data-cmd="${i}"`,1)).join('')}
+// drawer() — боковая панель: быстрая панель, недавние чаты, карточка аккаунта.
+function drawer(){
+ const qa=Object.keys(QP).filter(k=>!S.qp.includes(k));
+ return `<div class="dp"><div class="dm"><div class="dh"><span class="lgs">Mia AI</span><span style="display:flex;gap:2px"><button class="ib" data-newchat>${I('compose',19)}</button><button class="ib" data-dc>${I('x',17)}</button></span></div>
+ <hr class="dsep"><div class="qh"><h6>Быстрая панель</h6><i data-qe>${I(QE?'chk':'edit',15)}</i></div>
+ ${S.qp.map(k=>QE?`<a class="dr">${I(QP[k][0],18)}${QP[k][1]}<i class="qm" data-qx="${k}">${I('x',15)}</i></a>`:`<a class="dr" ${QP[k][2]}>${I(QP[k][0],18)}${QP[k][1]}</a>`).join('')}
+ ${QE&&qa.length?`<hr class="dsep">`+qa.map(k=>`<a class="dr" data-qa="${k}">${I('plus',18)}${QP[k][1]}</a>`).join(''):''}
+ <hr class="dsep"><h6 style="margin-top:0">Недавние</h6>${CH.map((c,i)=>`<a class="dr" data-ch="${i}">${hx(c.t)}</a>`).join('')||'<small style="color:var(--mut);padding:8px 12px;display:block">Пока нет чатов</small>'}</div>
+ <div class="dacc" data-nv="set"><div class="av" ${S.avatar?`style="background:center/cover url(${S.avatar})"`:''}>${S.avatar?'':(S.nick?hx(S.nick[0].toUpperCase()):I('user',18))}</div><div class="an"><b>${hx(S.nick||'Гость')}</b><small>Аккаунт</small></div>${ACC.plan?`<span class="pro" data-pro>${hx(ACC.plan)}</span>`:''}</div></div><div class="dfade"></div>`}
+/* ===== RENDER ===== */
+// R(анимация) — ГЛАВНЫЙ РЕНДЕР: применяет тему и настройки внешнего вида, перерисовывает боковую панель и текущий экран.
+function R(a){
+ const id=cur(),r=document.documentElement;
+ r.dataset.th=S.theme;r.lang=S.ui;if(cur()!='about')AE=0;r.dataset.bub=S.bub;r.dataset.dens=S.dens;r.style.setProperty('--fs',S.fs+'px');$('.bg').style.opacity=S.bgi/100;document.body.classList.toggle('noanim',!S.glow);
+ $('.bg').style.display=S.fx?'block':'none';
+ $('#app').classList.toggle('o',DR);$('#dr').innerHTML=drawer();
+ const y=V.scrollTop;
+ /* @BRIDGE id=perms.status | who=открытие экрана «Разрешения» | out={pOv,pMic,pCon,pNot,pAcc,pBt} | note=реальный статус разрешений ОС */
+ /* @BRIDGE id=logs.tail | who=открытие экрана «Логи» | in={n} | out={lines:[[время,источник,текст,категория]]} | note=последние строки логов приложения */
+ /* @BRIDGE id=models.list | who=открытие экрана «Модели» | out={models:[{n:имя VRM,p:превью-картинка (url или data-URI), рендерится движком}]} | note=список VRM-моделей, найденных на устройстве */
+ if(MiaAPI.native){if(id=='perms'){const st=MiaAPI.call('perms.status');if(st)Object.assign(S,st)}else if(id=='logs'){const lg=MiaAPI.call('logs.tail',{n:200});if(lg&&lg.lines)LG=lg.lines}else if(id=='models'){if(a)mload()}else if(id=='acc'){if(a)accSet(MiaAPI.call('account.info'))}else if(id=='about'){const i=MiaAPI.call('app.info');if(i){ABOUT.ver=i.version||'';ABOUT.build=i.build||''}}}
+ V.innerHTML=VIEW[id]?VIEW[id]():gen(id);
+ V.className='scr'+(a?' in':'');V.style.overflowY=id=='chat'?'hidden':'auto';V.scrollTop=a?0:y;
+ if(id=='cmds')cList();if(id=='ai')pList();
+ if(id=='chat'){const m=$('#ms');if(m)m.scrollTop=1e5;at();upd();efInit();if(ED)placeTb()}
+ tr($('#app'));
+}
+// go(id) / back() — переход на экран и назад (стек st).
+const go=id=>{st.push(id);R(1)},back=()=>{st.length>1&&st.pop();R(1)};
+/* ===== SHEETS ===== */
+// shOpen(html) / shClose() — открыть/закрыть нижнюю шторку.
+const shOpen=h=>{$('#pn').innerHTML='<div class="gr"></div>'+h;$('#sh').classList.add('o');tr($('#pn'))},shClose=()=>$('#sh').classList.remove('o');
+// NT — типы блоков команды: [название, иконка, цвет]. trigger — триггеры, cond — условие, action — действие, anim — анимация, voice — озвучка.
+const NT={trigger:['Триггеры','search','#7aa2ff'],cond:['Условие','shield','#ff7ab6'],action:['Действие','cmd','#ffb86b'],anim:['Анимация','wave','#c08bff'],voice:['Голос','mic','#5be3a5']};
+// NN(тип) — новый пустой блок.
+const NN=t=>({trigger:{type:'trigger',v:''},cond:{type:'cond',v:'app',p:''},action:{type:'action',v:'yt',p:''},anim:{type:'anim',v:'rand'},voice:{type:'voice',v:FB}})[t];
+// COND — условия выполнения команды; COP — подсказка для параметра условия. Проверку условий выполняет приложение (device.query).
+const COND=[['app','Открыто приложение'],['wifi','Подключён к Wi-Fi'],['bt','Подключена Bluetooth-гарнитура'],['charge','Телефон на зарядке'],['time','Время суток'],['batt','Заряд ниже, %'],['mus','Играет музыка'],['dnd','Включён «Не беспокоить»'],['loc','Я нахожусь в месте'],['scr','Экран разблокирован']],COP={app:'Название приложения',wifi:'Имя сети (SSID)',bt:'Название устройства',time:'22:00–07:00',batt:'20',loc:'Дом'};
+// opts — варианты для <select>.
+const opts=(L,v)=>L.map(([k,l])=>`<option value="${k}" ${v==k?'selected':''}>${l}</option>`).join('');
+// nbody(блок) — поля внутри блока: триггеры (одно поле, фразы через запятую), условие, действие, анимация, фраза.
+function nbody(n,i){const f=`data-ni="${i}" data-nf=`;
+ if(n.type=='trigger')return `<textarea ${f}"v" rows="3" placeholder="Все фразы через запятую: на ютубе, на ютуб, в ютубе">${esc(n.v)}</textarea>`;
+ if(n.type=='cond')return `<select ${f}"v">${opts(COND,n.v)}</select>${COP[n.v]?`<input type="text" ${f}"p" value="${esc(n.p)}" placeholder="${COP[n.v]}">`:''}`;
+ if(n.type=='action')return `<select ${f}"v">${opts(ACT,n.v)}</select><input type="text" ${f}"p" value="${esc(n.p)}" placeholder="Параметр">`;
+ if(n.type=='anim')return `<select ${f}"v">${opts(ANM,n.v)}</select>`;
+ return `<input type="text" ${f}"v" value="${esc(n.v)}" placeholder="Что скажет Mia AI">`}
+// edSheet() — окно редактора команды: блоки можно перетаскивать и добавлять из палитры; кнопки «Проверить / Сохранить / Удалить».
+function edSheet(){const sc=$('#pn').scrollTop;
+ shOpen(`<div class="sh" style="margin-bottom:8px"><button class="btn" data-xs>Отмена</button><b style="align-self:center;font-weight:500">Команда</b><span style="width:70px"></span></div>
+ <input type="text" data-e="n" value="${esc(E.n)}" placeholder="Название">
+ <div class="cv2">${E.nodes.map((n,i)=>{const[t,,c]=NT[n.type];return `<div class="nd" style="--c:${c}"><div class="nh"><span class="gp" data-dg="n${i}">${I('grid',15)}</span><b>${t}</b><i data-nx="${i}">${I('x',14)}</i></div>${nbody(n,i)}</div>`}).join('<div class="cn"></div>')||'<div class="emp">Перетащи блок сюда</div>'}</div>
+ <div class="pal">${Object.keys(NT).map(k=>`<span class="pc2" data-dg="+${k}" style="--c:${NT[k][2]}">${I('plus',13)}${NT[k][0]}</span>`).join('')}</div>
+ <div style="display:flex;gap:8px;margin-top:16px"><button class="btn" style="flex:1" data-test>Проверить</button><button class="btn act" style="flex:1" data-save>Сохранить</button>${EI>=0?'<button class="btn red" data-del>Удалить</button>':''}</div>`);$('#pn').scrollTop=sc}
+// sync() — собирает команду из блоков: триггеры (разбор по запятой), условия, действие, анимация, озвучка.
+function sync(){const N=E.nodes,ac=N.find(n=>n.type=='action'),an=N.find(n=>n.type=='anim'),vo=N.find(n=>n.type=='voice');E.t=N.filter(n=>n.type=='trigger').flatMap(n=>n.v.split(',')).map(x=>x.trim()).filter(Boolean);E.c=N.filter(n=>n.type=='cond').map(n=>({k:n.v,p:n.p||''}));E.a=ac?ac.v:'say';E.p=ac?ac.p||'':'';E.anim=an?an.v:'rand';E.tts=!!vo;E.fb=vo?vo.v:FB}
+// openCmd(индекс) — открыть команду (-1 — новая).
+const openCmd=i=>{EI=i;E=i<0?{n:'new_command',t:[],a:'yt',p:'',tts:true,anim:'rand',fb:FB,on:true}:{...S.cmds[i],t:[...S.cmds[i].t]};E.nodes=[{type:'trigger',v:E.t.join(', ')},...(E.c||[]).map(c=>({type:'cond',v:c.k,p:c.p})),{type:'action',v:E.a,p:E.p},{type:'anim',v:E.anim},...(E.tts?[{type:'voice',v:E.fb}]:[])];edSheet()};
+document.addEventListener('pointerdown',e=>{const h=e.target.closest('[data-dg]');if(!h||!$('#sh').classList.contains('o'))return;ND={k:h.dataset.dg,x:e.clientX,y:e.clientY};e.preventDefault()});
+document.addEventListener('pointermove',e=>{if(!ND)return;
+ if(!ND.g&&Math.hypot(e.clientX-ND.x,e.clientY-ND.y)>8){const g=document.createElement('div');g.className='ghost';g.textContent=trs(NT[ND.k[0]=='+'?ND.k.slice(1):E.nodes[+ND.k.slice(1)].type][0]);document.body.appendChild(g);ND.g=g}
+ if(!ND.g)return;ND.g.style.left=e.clientX+'px';ND.g.style.top=e.clientY+'px';
+ const cs=[...document.querySelectorAll('.nd')];let i=0;cs.forEach(c=>{const b=c.getBoundingClientRect();if(e.clientY>b.top+b.height/2)i++});
+ cs.forEach(c=>c.classList.remove('ins','insb'));if(cs[i])cs[i].classList.add('ins');else if(cs.length)cs[cs.length-1].classList.add('insb');ND.i=i});
+['pointerup','pointercancel'].forEach(n=>document.addEventListener(n,()=>{if(!ND)return;const d=ND;ND=null;if(d.g)d.g.remove();
+ if(d.k[0]=='+')E.nodes.splice(d.g?d.i:E.nodes.length,0,NN(d.k.slice(1)));
+ else if(d.g){const f=+d.k.slice(1),[n]=E.nodes.splice(f,1);E.nodes.splice(d.i>f?d.i-1:d.i,0,n)}
+ else return;edSheet()}));
+/* ===== CHAT LOGIC ===== */
+// send(текст) — отправить сообщение приложению; ответ приходит асинхронно (onChatToken / onChatDone).
+function send(t){t=(t||'').trim();if(!t&&!AT.length)return;const at=AT,fl=at.length?(t?'<br>':'')+'📎 '+at.map(a=>hx(a.n)).join(', '):'';AT=[];MD=false;M.push(['u',hx(t)+fl]);R();
+ /* @BRIDGE id=chat.send | who=send(t) | in={text,attachments:[{n,u}]} | note=приложение запрашивает выбранного провайдера ИИ (и обрабатывает голосовые команды) и отвечает через window.onChatToken / window.onChatDone */
+ MiaAPI.go('chat.send',{text:t,attachments:at})}
+// onChatToken/onChatDone — нативная сторона зовёт эти функции (через evaluateJavascript), когда готов ответ ИИ.
+/* @BRIDGE id=chat.token | who=приходит от приложения во время генерации | in={text} | note=добавить/обновить текст последнего ответа по мере генерации (стриминг), необязательно */
+/* @BRIDGE id=chat.done | who=приходит от приложения когда ответ готов | in={text} | note=добавить финальный ответ модели в ленту */
+window.onChatDone=t=>{const i=lastBot();if(i>=0&&M[i][2]=='stream'){M[i][1]=t;M[i].length=2}else M.push(['b',t]);R()};
+window.onChatToken=t=>{const i=lastBot();if(i>=0&&M[i][2]=='stream'){M[i][1]+=t}else{M.push(['b',t,'stream'])}R()};
+/* @BRIDGE id=voice.dictate | who=приложение → страница, window.onChatDictate(t) | in={text} | note=распознанный голосом текст: подставить в поле ввода (микрофон/Live) */
+window.onChatDictate=t=>{const i=$('#ci');if(i){i.value=t;send(t)}};
+// Остальные вызовы приложения → страница (evaluateJavascript):
+/* @BRIDGE id=onMediaState | in={visible,title,artist,cover,playing} | note=показать/скрыть бабл музыки и обновить трек */
+window.onMediaState=s=>{MS={...MS,...s};PL=!!MS.playing;if('visible' in s)MU=s.visible?(MU||1):0;rsoft()};
+/* @BRIDGE id=onWidgetData | in={weather,rate,stats,tok} | note=обновить данные виджетов без запроса */
+window.onWidgetData=d=>{WX=d;rsoft()};
+/* @BRIDGE id=onTtsEnd | note=озвучка закончилась (сбросить кнопку TTS) */
+window.onTtsEnd=()=>{SP=-1;ttsUI()};
+/* @BRIDGE id=onTermOut | in=text | note=дописать вывод в терминал */
+window.onTermOut=x=>{TL.push(['tl1',x]);termUpd()};
+/* @BRIDGE id=onAgentSteps | in=[[название,0 ждёт|1 идёт|2 готово]] | note=ход выполнения агента */
+window.onAgentSteps=s=>{AG.steps=s;R()};
+/* @BRIDGE id=onAgentDone | note=агент закончил */
+window.onAgentDone=()=>{AG.run=0;toast('Агент завершил работу');R()};
+/* @BRIDGE id=onAccount | in={auth,nick,email,avatar,plan,usage} | note=аккаунт изменился в приложении */
+window.onAccount=r=>{accSet(r);R()};
+// EVENTS: все нажатия обрабатываются одним обработчиком по атрибутам data-*. Над каждой веткой написано, что делает кнопка.
+/* ===== EVENTS ===== */
+document.addEventListener('click',e=>{
+ const q=s=>e.target.closest(s);let el;
+ if(Date.now()-DBS<300)return;
+ if(ED&&!q('.wg,.edb,.wtb,.shw'))return;
+ if(S.haptic&&navigator.vibrate)navigator.vibrate(8);
+ if(MD&&!q('.mdp,[data-md]')){MD=false;R()}
+ // data-tts — TTS — озвучить последний ответ / остановить
+ if(el=q('[data-tts]'))return tts(lastBot());
+ // data-vol — «+» / «−» громкость озвучки (во время речи)
+ if(el=q('[data-vol]')){S.vol=Math.max(0,Math.min(100,S.vol+ +el.dataset.vol));sv();toast('Громкость '+S.vol+'%');if(SP>=0)tts(SP,1);return}
+ // data-3d — 3D: приложение показывает VRM-сцену (bridge scene.show).
+ if(q('[data-3d]')){MiaAPI.go('scene.show');return}
+ // data-mdl — карточка модели — выбрать
+ /* @BRIDGE id=model.select | who=карточка модели | in={name} | note=загрузить выбранную VRM-модель в движок */
+ if(el=q('[data-mdl]')){S.model=el.dataset.mdl;sv();MiaAPI.call('model.select',{name:S.model});return R()}
+ // data-wk — «⋯» на виджете — показать/скрыть панель S/M/L и корзину
+ if(el=q('[data-wk]')){SW=SW==el.dataset.wk?'':el.dataset.wk;return R()}
+ // data-wst — «Стиль» — шторка стиля виджетов
+ if(q('[data-wst]'))return wst();
+ // data-ws — вариант стиля виджетов (размытие / фон)
+ if(el=q('[data-ws]')){S[el.dataset.ws]=+el.dataset.v;sv();[...el.parentNode.children].forEach(u=>u.classList.toggle('on',u==el));return R()}
+ // data-tadd — добавить задачу
+ if(q('[data-tadd]'))return tadd();
+ // data-tdel — удалить задачу
+ if(el=q('[data-tdel]')){S.tasks.splice(+el.dataset.tdel,1);sv();return R()}
+ // data-tk — отметить задачу выполненной / вернуть
+ if(el=q('[data-tk]')){const t=S.tasks[+el.dataset.tk];t.d=t.d?0:1;sv();return R()}
+ // data-tclr — удалить выполненные задачи
+ if(q('[data-tclr]')){S.tasks=S.tasks.filter(t=>!t.d);sv();return R()}
+ // data-tclear — очистить терминал
+ if(q('[data-tclear]')){TL=[];return R()}
+ // data-agrun — запустить/остановить агента (имитация)
+ if(q('[data-agrun]'))return agrun();
+ // data-pdel — удалить свой провайдер
+ if(el=q('[data-pdel]')){S.provs.splice(+el.dataset.pdel,1);PX=-1;sv();return R()}
+ // data-lk — карточка-ссылка на экране «О приложении»: открывает ссылку; в режиме правки не нажимается
+ if(el=q('[data-lk]')){if(AE)return;return openLk(el.dataset.lk)}
+ // data-abe — карандаш в шапке «О приложении»: режим правки ссылок (повторное нажатие сохраняет)
+ if(q('[data-abe]')){AE=!AE;if(!AE)sv();return R()}
+ // data-absh — «Поделиться»: системное меню (на сайте — копирует ссылку)
+ if(q('[data-absh]')){const d={title:ABOUT.name,text:T(ABOUT.tagline),url:S.ab.web||location.href};/* @BRIDGE id=app.share | who=«Поделиться» | in={title,text,url} | note=системное меню «Поделиться» */
+  if(MiaAPI.native){MiaAPI.call('app.share',d);return}if(navigator.share)navigator.share(d).catch(()=>{});else{try{navigator.clipboard.writeText(d.url)}catch(x){}toast('Ссылка скопирована')}return}
+ // data-abu — «Проверить обновления»
+ /* @BRIDGE id=app.checkUpdate | who=«Проверить обновления» | out={text} | note=проверить обновления, text — что показать пользователю */
+ if(q('[data-abu]')){const r=MiaAPI.go('app.checkUpdate');if(r&&r.text)toast(r.text);return}
+ // data-abl — «Лицензии открытого ПО»
+ /* @BRIDGE id=app.licenses | who=«Лицензии открытого ПО» | note=открыть экран лицензий */
+ if(q('[data-abl]')){MiaAPI.go('app.licenses');return}
+ // data-abd — «Поддержать»: открывает ссылку на страницу поддержки
+ if(q('[data-abd]'))return openLk('donate');
+ // data-pro — бейдж плана — тарифы
+ /* @BRIDGE id=account.plans | who=бейдж плана | note=открыть экран тарифов */
+ if(q('[data-pro]')){MiaAPI.go('account.plans');return}
+ // data-live — кнопка «Live» — включить режим Live
+ if(q('[data-live]')){LV=1;S.listen=true;sv();if(MiaAPI.native)MiaAPI.call('voice.start',{live:true});return R()}
+ // data-lx — крестик на Live-баббле — выйти из Live
+ if(q('[data-lx]')){LV=0;LM=0;S.listen=false;sv();if(MiaAPI.native)MiaAPI.call('voice.stop',{live:true});return R()}
+ // data-soon — пункты «скоро» (больше не используются)
+ if(el=q('[data-soon]'))return toast(el.dataset.soon+' — скоро');
+ // data-qe — карандаш быстрой панели — режим правки
+ if(q('[data-qe]')){QE=!QE;return R()}
+ // data-qx — убрать пункт из быстрой панели
+ if(el=q('[data-qx]')){S.qp=S.qp.filter(k=>k!=el.dataset.qx);sv();return R()}
+ // data-qa — добавить пункт в быструю панель
+ if(el=q('[data-qa]')){S.qp.push(el.dataset.qa);sv();return R()}
+ // data-px — раскрыть/свернуть провайдера
+ if(el=q('[data-px]')){PX=PX===+el.dataset.px?-1:+el.dataset.px;return R()}
+ // data-nx — удалить блок в редакторе команды
+ if(el=q('[data-nx]')){E.nodes.splice(+el.dataset.nx,1);return edSheet()}
+ // data-lm — микрофон Live вкл/выкл
+ if(q('[data-lm]')){LM=!LM;S.listen=!LM;sv();if(MiaAPI.native)MiaAPI.call(LM?'voice.stop':'voice.start',{live:true});return R()}
+ // data-mic — микрофон в поле ввода — запись голоса
+ /* @BRIDGE id=voice.start | who=включение микрофона кнопкой в поле ввода | note=начать слушать, распознанный текст вернуть через onChatDictate */
+ /* @BRIDGE id=voice.stop | who=повторное нажатие на микрофон | note=остановить прослушивание */
+ if(q('[data-mic]')){RC=!RC;$('#mb').classList.toggle('rec',RC);$('#ci').placeholder=T(RC?'Слушаю…':'Сообщение');if(MiaAPI.native)MiaAPI.call(RC?'voice.start':'voice.stop',RC?{}:{dict:true});return}
+ // data-att — плюс — шторка вложений (фото/файл)
+ if(q('[data-att]'))return shOpen('<div class="card">'+row('Фото','',I('img',18),'data-ap="image/*"')+row('Файл','',I('file',18),'data-ap=""')+'</div>');
+ // data-ap — выбор типа вложения
+ if(el=q('[data-ap]')){shClose();
+  /* @BRIDGE id=attach.pick | who=выбор вложения | in={kind:'image'|'file'} | out={items:[{n:имя,u:uri}]} | note=системный выбор фото/файла */
+  if(MiaAPI.native){const r=MiaAPI.call('attach.pick',{kind:el.dataset.ap?'image':'file'});if(r&&r.items){AT.push(...r.items);at();upd()}return}
+  const f=$('#fl');f.accept=el.dataset.ap;f.click();return}
+ // data-ad — убрать вложение
+ if(el=q('[data-ad]')){AT.splice(+el.dataset.ad,1);at();upd();return}
+ // data-ct — переключатель команды вкл/выкл
+ if(el=q('[data-ct]')){const c=S.cmds[+el.dataset.ct];c.on=!c.on;sv();el.classList.toggle('on',c.on);return}
+ // data-cmd — открыть редактор команды
+ if(el=q('[data-cmd]'))return openCmd(+el.dataset.cmd);
+ // data-new — плюс в шапке — новая команда
+ if(q('[data-new]'))return openCmd(-1);
+ // data-open — меню — открыть боковую панель
+ if(q('[data-open]')){DR=true;chload();return R()}
+ // data-dc — закрыть боковую панель
+ if(q('[data-dc]')){DR=false;return R()}
+ // data-nv — пункт меню/быстрой панели — переход на экран (виджеты — редактор)
+ if(el=q('[data-nv]')){DR=false;const k=el.dataset.nv;if(k=='widgets'){st=['chat'];ED=true}else st=['chat',k];return R(1)}
+ // data-ch — недавний чат — открыть
+ /* @BRIDGE id=chats.open | who=чат в боковой панели | in={id} | out={messages:[['u'|'b',текст]]} | note=история выбранного чата */
+ if(el=q('[data-ch]')){DR=false;const r=MiaAPI.go('chats.open',{id:CH[+el.dataset.ch].id});M=((r&&r.messages)||[]).map(([k,x])=>[k,hx(x)]);st=['chat'];return R(1)}
+ // data-newchat — новый чат
+ /* @BRIDGE id=chats.new | who=«новый чат» | note=начать новый чат (сбросить контекст модели) */
+ if(q('[data-newchat]')){MiaAPI.call('chats.new');M=[];DR=false;st=['chat'];return R(1)}
+ // data-md — шапка чата — список провайдеров
+ if(q('[data-md]')){MD=!MD;return R()}
+ // data-sel — выбор провайдера в списке
+ if(el=q('[data-sel]')){S.sel=el.dataset.sel;MD=false;sv();return R()}
+ // data-go — переход на экран настроек
+ if(el=q('[data-go]'))return(MD=false,go(el.dataset.go));
+ // data-back — кнопка «назад»
+ if(q('[data-back]'))return back();
+ // data-t — переключатель настройки
+ /* @BRIDGE id=perms.request | who=включение одного из переключателей pOv/pMic/pCon/pNot/pAcc/pBt | in={name} | out={granted} | note=показать системный диалог запроса разрешения */
+ if(el=q('[data-t]')){const k=el.dataset.t;const permKeys={pOv:'overlay',pMic:'mic',pCon:'contacts',pNot:'notifications',pAcc:'accessibility',pBt:'bluetooth'};
+  if(MiaAPI.native&&permKeys[k]&&!S[k]){const r=MiaAPI.call('perms.request',{name:permKeys[k]});S[k]=!!(r&&r.granted);sv();return R()}
+  S[k]=!S[k];sv();return R()}
+ // data-s — сегментный выбор настройки / темы
+ if(el=q('[data-s]')){const k=el.dataset.s;S[k]=el.dataset.v;if(k=='preset')[S.ovW,S.ovH]=PRE[S.preset];sv();return R()}
+ // data-c — выбор цвета
+ if(el=q('[data-c]')){S[el.dataset.k]=el.dataset.c;sv();return R()}
+ // data-pin — закрепить провайдера в списке чата
+ if(el=q('[data-pin]')){const p=S.provs[+el.dataset.pin];p.pin=p.pin?0:1;sv();return R()}
+ // data-mu — бабл музыки — свернуть/раскрыть
+ if(el=q('[data-mu]')){MU=+el.dataset.mu;return R()}
+ // data-mc — кнопки плеера: пред / пауза / след / закрыть
+ if(el=q('[data-mc]')){const k=el.dataset.mc;
+  /* @BRIDGE id=media.control | who=кнопки плеера (data-mc) | in={action:'prev'|'toggle'|'next'|'close'} | note=управлять медиаплеером телефона; новое состояние приложение присылает в window.onMediaState */
+  MiaAPI.go('media.control',{action:{p:'prev',pl:'toggle',n:'next',x:'close'}[k]});if(k=='x'){MU=0;PL=false}return R()}
+ // data-pr — чип-подсказка — отправить как сообщение
+ if(el=q('[data-pr]'))return send(el.dataset.pr);
+ // data-send — кнопка «отправить»
+ if(q('[data-send]'))return send($('#ci').value);
+ // data-wx — корзина — удалить виджет (панель S/M/L)
+ if(el=q('[data-wx]')){const id=el.dataset.wx,g=$('[data-w="'+id+'"]');if(g)g.classList.add('gone');SW='';setTimeout(()=>{S.wd=S.wd.filter(w=>w.id!=id);sv();R()},230);return}
+ // data-wz — S / M / L — размер выбранного виджета
+ if(el=q('[data-wz]')){const w=S.wd.find(w=>w.id==el.dataset.wz);w.z=+el.dataset.v;sv();return R()}
+ // data-wdone — «Готово» — выйти из редактора виджетов
+ if(q('[data-wdone]')){ED=false;SW='';return R()}
+ // data-wadd — «Добавить» — шторка выбора виджета
+ if(q('[data-wadd]')){const fr=Object.keys(WN).filter(k=>!S.wd.some(w=>w.id==k));return shOpen('<h6>Добавить виджет</h6><div class="card">'+(fr.map(k=>row(WN[k],'',I('plus',18),`data-wa="${k}"`)).join('')||row('Все виджеты уже добавлены'))+'</div>')}
+ // data-wa — выбранный виджет добавить на экран
+ if(el=q('[data-wa]')){const n=S.wd.length;NW=el.dataset.wa;S.wd.push({id:NW,x:6+(n%2)*46,y:10+5.5*(n%6),z:0});sv();shClose();R();NW='';return}
+ // data-lf — фильтр логов
+ if(el=q('[data-lf]')){LF=el.dataset.lf;return R()}
+ // data-b — кнопки-действия: очистить логи, обновить модели, свой провайдер, аватар, вход/выход, экспорт, сброс и др.
+ if(el=q('[data-b]')){const b=el.dataset.b;
+  if(b=='clear'){LG=[];if(MiaAPI.native)MiaAPI.call('logs.clear');return R()}
+  /* @BRIDGE id=logs.copy | who=«Копировать» в логах | in={text} | note=скопировать логи в буфер обмена */
+  if(b=='copy'){const tx=LG.map(l=>l.join(' ')).join('\n');if(MiaAPI.native)MiaAPI.call('logs.copy',{text:tx});else try{navigator.clipboard.writeText(tx)}catch(x){}return toast('Логи скопированы')}
+  /* @BRIDGE id=models.folder | who=«Папка с моделями» | note=выбрать/открыть папку с VRM-моделями; затем страница заново запросит models.list */
+  if(b=='folder'){if(MiaAPI.go('models.folder')){mload();sv();R()}return}
+  /* @BRIDGE id=overlay.reset | who=«Сбросить позицию» | note=вернуть окно оверлея в исходную позицию */
+  if(b=='resetpos'){S.pos={};sv();MiaAPI.call('overlay.reset');R();return toast('Позиции сброшены')}
+  // data-b="refresh" — «Найти модели»: нативно сканирует папку моделей на устройстве.
+  /* @BRIDGE id=models.list | who=кнопка «Найти модели» | out={models:[{n,p}]} | note=то же, что и при открытии экрана, но по запросу пользователя */
+  if(b=='refresh'){if(!MiaAPI.native)return MiaAPI.go('models.list');const n0=S.ml.length;mload();sv();R();return toast(S.ml.length>n0?'Найдено моделей: '+(S.ml.length-n0):'Новых моделей нет')}
+  if(b=='pcustom'){S.provs.unshift({id:'c'+Date.now(),n:'Свой провайдер',m:'',k:'',pin:0,kl:'API-ключ',u:'',custom:1});PX=0;PQ='';sv();return R()}
+  /* @BRIDGE id=account.avatar | who=«Сменить фото» | out={uri} | note=выбрать фото профиля, вернуть uri/data-URI */
+  if(b=='avatar'){if(MiaAPI.native){const r=MiaAPI.call('account.avatar');if(r&&r.uri){S.avatar=r.uri;sv();R()}return}return $('#fa').click()}
+  /* @BRIDGE id=account.login | who=«Войти в аккаунт» | out={auth,nick,email,avatar,plan,usage} | note=открыть вход (OAuth/почта) и вернуть данные аккаунта */
+  if(b=='login'){const r=MiaAPI.go('account.login');if(r){accSet({auth:true,...r});R()}return}
+  /* @BRIDGE id=account.logout | who=«Выйти» | note=выйти из аккаунта */
+  if(b=='logout'){if(MiaAPI.go('account.logout')){accSet({auth:false});R()}return}
+  /* @BRIDGE id=data.export | who=«Экспорт данных» | in={json} | note=сохранить JSON в файл (ключи провайдеров вырезаны) */
+  if(b=='exp'){const js=JSON.stringify({...S,provs:S.provs.map(p=>({...p,k:''}))},null,1);if(MiaAPI.native){MiaAPI.call('data.export',{json:js});return toast('Данные экспортированы')}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([js],{type:'application/json'}));a.download='mia-ai-data.json';a.click();return toast('Данные экспортированы')}
+  if(b=='delacc'){/* @BRIDGE id=account.reset | who=«Сбросить все данные» | note=стереть данные приложения (настройки, чаты, ключи) */
+  if(confirm(T('Сбросить все данные приложения?'))){if(MiaAPI.native)MiaAPI.call('account.reset');else try{localStorage.removeItem('mia3')}catch(x){}location.reload()}return}
+  return}
+ // data-xs — закрыть шторку
+ if(e.target.id=='sh'||q('[data-xs]'))return shClose();
+ // data-dt — удалить триггер (старое)
+ if(el=q('[data-dt]')){E.t.splice(+el.dataset.dt,1);return edSheet()}
+ // data-add — добавить триггер (старое)
+ if(q('[data-add]')){const v=$('#nt').value.trim();if(v){E.t.push(v);edSheet()}return}
+ // data-et — озвучка команды (старое)
+ if(q('[data-et]')){E.tts=!E.tts;return edSheet()}
+ // data-test — «Проверить» команду: при наличии моста реально опрашивает условия (Wi-Fi, заряд и т.д.)
+ /* @BRIDGE id=device.query | who=кнопка «Проверить» в редакторе команды | in={cond,param} | out={ok} | note=вернуть, выполняется ли условие сейчас (датчик/состояние телефона) */
+ if(q('[data-test]')){const ac=E.nodes.find(n=>n.type=='action');const conds=E.nodes.filter(n=>n.type=='cond');
+  if(MiaAPI.native&&conds.length){const res=conds.map(c=>{const r=MiaAPI.call('device.query',{cond:c.v,param:c.p});return (COND.find(x=>x[0]==c.v)||[])[1]+': '+(r&&r.ok?'да':'нет')});return toast(res.join(' · ')+' → '+((ACT.find(a=>a[0]==(ac||{}).v)||[])[1]||'без действия'))}
+  if(!MiaAPI.native)return MiaAPI.go('device.query');
+  return toast('Проверка: '+((ACT.find(a=>a[0]==(ac||{}).v)||[])[1]||'без действия'))}
+ // data-save — «Сохранить» команду
+ if(q('[data-save]')){sync();delete E.nodes;EI<0?S.cmds.push(E):S.cmds[EI]=E;sv();shClose();return R()}
+ // data-del — «Удалить» команду
+ if(q('[data-del]')){S.cmds.splice(EI,1);sv();shClose();return R()}
+});
+document.addEventListener('input',e=>{const t=e.target,d=t.dataset;if(t.id=='ci')upd();
+ if(d.ni!=null)E.nodes[+d.ni][d.nf]=t.value;
+ else if(d.r){S[d.r]=+t.value;t.previousElementSibling.lastChild.textContent=t.value+d.u;sv()}
+ else if(d.i){S[d.i]=t.value;sv()}
+ else if(d.pk!=null){S.provs[+d.pk].k=t.value;sv()}
+ else if(d.pm!=null){S.provs[+d.pm].m=t.value;sv()}
+ else if(d.ab!=null){S.ab[d.ab]=t.value;sv()}
+ else if('pq' in d){PQ=t.value;pList()}
+ else if(d.pn!=null){S.provs[+d.pn].n=t.value;sv()}
+ else if(d.pu!=null){S.provs[+d.pu].u=t.value;sv()}
+ else if('q' in d){QF=t.value;cList();tr($('#app'))}
+ else if(d.e)E[d.e]=t.value});
+document.addEventListener('change',e=>{if(e.target.id=='fl'){[...e.target.files].forEach(f=>AT.push({n:f.name,u:''}));e.target.value='';at();upd();return}if(e.target.dataset.pk!=null)R();if(e.target.id=='fa'){const f=e.target.files[0];if(f){const r=new FileReader();r.onload=()=>{S.avatar=r.result;sv();R()};r.readAsDataURL(f)}}const d=e.target.dataset;if(d.ni!=null&&d.nf=='v'&&E&&E.nodes[+d.ni]&&E.nodes[+d.ni].type=='cond')edSheet()});
+document.addEventListener('keydown',e=>{if(e.key!='Enter')return;if(e.target.id=='ci')send(e.target.value);if(e.target.id=='tn')tadd();if(e.target.id=='ti'){const v=e.target.value;e.target.value='';trun(v)}});
+// Виджеты: долгое нажатие включает редактор, в редакторе виджет можно двигать; позиция в % сохраняется в S.wd.
+/* widget drag + long press to edit */
+document.addEventListener('pointerdown',e=>{const w=e.target.closest('.wg');if(!w||e.target.closest('.wt,input,.wk')||(!ED&&e.target.closest('.ef-trk,.ef-chips')))return;
+ if(!ED){LS=[e.clientX,e.clientY];LP=setTimeout(()=>{ED=true;R()},550);return}
+ const c=w.parentElement.getBoundingClientRect(),r=w.getBoundingClientRect();
+ DG={w,o:S.wd.find(x=>x.id==w.dataset.w),c,dx:e.clientX-r.left,dy:e.clientY-r.top,mx:100-r.width/c.width*100,my:(c.height-r.height-110)/c.height*100,mn:56/c.height*100};w.classList.add('drag');e.preventDefault()});
+document.addEventListener('pointermove',e=>{
+ if(LP&&Math.hypot(e.clientX-LS[0],e.clientY-LS[1])>10){clearTimeout(LP);LP=0}
+ if(!DG)return;
+ const x=Math.max(0,Math.min(DG.mx,(e.clientX-DG.c.left-DG.dx)/DG.c.width*100)),y=Math.max(DG.mn,Math.min(DG.my,(e.clientY-DG.c.top-DG.dy)/DG.c.height*100));
+ DG.o.x=x;DG.o.y=y;DG.w.style.left=x+'%';DG.w.style.top=y+'%';placeTb()});
+['pointerup','pointercancel'].forEach(n=>document.addEventListener(n,()=>{clearTimeout(LP);LP=0;if(DG){DG.w.classList.remove('drag');sv();DG=null}}));
+/* ===== v5 helpers ===== */
+// TH — список тем [id, название, цвет]. Выбор темы — сегменты в «Персонализации»; у каждой темы свой фон (.fx в CSS).
+const TH=[['purple','Фиолет','#5b21ff'],['green','Зелень','#0fbf7a'],['pink','Роза','#ecaeae'],['mono','Моно','#9a9a9a'],['ocean','Океан','#0aa5b8']];
+// hx — экранирование текста для вставки в HTML.
+const hx=v=>String(v==null?'':v).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// bp(ключ) — сохранённая позиция перетаскиваемого бабла (lv — Live, mu — музыка).
+const bp=k=>S.pos[k]?` style="left:${S.pos[k][0]}px;top:${S.pos[k][1]}px;right:auto;bottom:auto;margin:0"`:'';
+// lastBot() — индекс последнего ответа Mia AI (его читает кнопка TTS).
+const lastBot=()=>{for(let i=M.length-1;i>=0;i--)if(M[i][0]=='b')return i;return -1};
+// qa() — ряд кнопок под полем ввода: TTS (озвучить последний ответ; + / − громкость во время речи), 3D (открыть сцену).
+const qa=()=>`<div class="qa"><i data-tts class="${SP>=0?'on':''}">${I(SP>=0?'stop':'vol',14)}TTS</i><i class="vv" data-vol="-10">−</i><i class="vv" data-vol="10">+</i><i data-3d>${I('cube',14)}3D</i></div>`;
+// ttsUI() — обновляет вид кнопки TTS без перерисовки экрана.
+const ttsUI=()=>document.querySelectorAll('[data-tts]').forEach(b=>{const on=SP>=0;b.classList.toggle('on',on);b.innerHTML=I(on?'stop':'vol',14)+'TTS'});
+// tts(индекс, повтор) — озвучить ответ M[n] движком приложения; повторный вызов — остановить.
+/* @BRIDGE id=tts.speak | who=tts(n) / кнопка TTS | in={text,volume 0..100} | note=озвучить текст; когда речь закончилась — window.onTtsEnd() */
+/* @BRIDGE id=tts.stop | who=повторное нажатие TTS | note=остановить озвучку */
+function tts(n,f){if(n<0)return toast('Пока нечего озвучивать');if(SP==n&&!f){MiaAPI.go('tts.stop');SP=-1;return ttsUI()}
+ if(!MiaAPI.go('tts.speak',{text:M[n][1].replace(/<[^>]+>/g,' '),volume:S.vol}))return;SP=n;ttsUI()}
+
+// placeTb() — ставит панель S/M/L/корзина рядом с выбранным виджетом так, чтобы не перекрывать другие виджеты и не выходить за экран.
+function placeTb(){const t=$('.wtb'),w=SW&&$('[data-w="'+SW+'"]');if(!t||!w)return;const c=$('.cht').getBoundingClientRect(),r=w.getBoundingClientRect(),tw=t.offsetWidth,th=t.offsetHeight,g=8;
+ const o=[...document.querySelectorAll('.wg')].filter(x=>x!==w).map(x=>x.getBoundingClientRect());
+ const C=[[r.left,r.top-th-g],[r.left,r.bottom+g],[r.right+g,r.top],[r.left-tw-g,r.top],[r.right-tw,r.top-th-g],[r.right-tw,r.bottom+g]];
+ const ok=([x,y])=>x>=c.left&&x+tw<=c.right&&y>=c.top+52&&y+th<=c.bottom-60&&!o.some(q=>x<q.right&&x+tw>q.left&&y<q.bottom&&y+th>q.top);
+ const p=C.find(ok)||C[1];t.style.left=Math.max(0,Math.min(c.width-tw,p[0]-c.left))+'px';t.style.top=Math.max(0,p[1]-c.top)+'px'}
+// wst() — шторка «Стиль виджетов»: с размытием / без, с фоном / без.
+const wst=()=>{const sg=(k,a,b)=>`<div class="blk"><b>${k[1]}</b><div class="seg">${[[1,a],[0,b]].map(([v,l])=>`<u class="${(+!!S[k[0]])==v?'on':''}" data-ws="${k[0]}" data-v="${v}">${l}</u>`).join('')}</div></div>`;
+ shOpen(`<h6 style="margin-top:4px">Стиль виджетов</h6><div class="card">${sg(['wBlur','Размытие'],'С размытием','Без размытия')}${sg(['wBg','Фон'],'С фоном','Без фона')}</div>`)};
+// tadd() — добавить задачу.
+function tadd(){const e=$('#tn'),v=e&&e.value.trim();if(v){S.tasks.unshift({t:v,d:0});sv();R()}}
+// tout() — вывод терминала.
+const tout=()=>TL.map(l=>`<div class="${l[0]}">${hx(l[1])}</div>`).join('');
+// trun(строка) — выполнить команду терминала через приложение.
+/* @BRIDGE id=terminal.exec | who=trun(v) | when=Enter в строке терминала | in={cmd} | out={out} | note=выполнить команду, вернуть вывод; длинный вывод — позже через window.onTermOut(text). «clear» обрабатывается на странице */
+function trun(v){v=v.trim();if(!v)return;if(v=='clear'){TL=[];return termUpd()}TL.push(['tl0','› '+v]);const r=MiaAPI.go('terminal.exec',{cmd:v});if(r&&r.out!=null)TL.push(['tl1',r.out]);termUpd()}
+// termUpd() — перерисовать вывод терминала
+function termUpd(){const o=$('#to');if(o){o.innerHTML=tout();o.parentElement.scrollTop=1e5;const i=$('#ti');if(i)i.focus()}}
+// agrun() — запустить / остановить агента через приложение; ход выполнения приходит в onAgentSteps.
+/* @BRIDGE id=agent.start | who=agrun() | when=«Запустить агента» | in={goal,caps:{web,files,apps,confirm}} | note=запустить агента; прогресс — window.onAgentSteps([[название,0|1|2]]), конец — window.onAgentDone() */
+/* @BRIDGE id=agent.stop | who=agrun() | when=«Остановить» | note=прервать агента */
+function agrun(){const A=AG;if(A.run){A.run=0;MiaAPI.call('agent.stop');return R()}const g=($('#ag').value||'').trim();if(!g)return toast('Укажите цель');A.goal=g;if(!MiaAPI.go('agent.start',{goal:g,caps:{web:S.agWeb,files:S.agFiles,apps:S.agApps,confirm:S.agConf}}))return;A.run=1;A.steps=[];R()}
+// ===== ВИДЖЕТ «УСИЛИЕ» (режим рассуждений) =====
+// Уровень S.pw (0..5): Low, Medium, High, X-hard, Max, Ultra. На «Ultra» включается режим «галактика» и множитель S.pwm (1 / 5 / 10).
+// Хранение: S.pw и S.pwm сохраняются через sv() (settings.set) — приложение читает эти ключи.
+/* @BRIDGE id=effort.set | who=ползунок/чипы виджета «Усилие» | when=пользователь выбрал уровень или множитель | in={level:0..5,mult:1|5|10} | note=применить режим рассуждений модели; на уровне 5 (Ultra) mult — множитель */
+// Приложение → страница: window.EffortWidget.set(уровень, множитель) / .get().
+// efHTML() рисует карточку (вызывается из wdg()), efInit() вешает поведение после каждого R().
+const EF_L=['Low','Medium','High','X-hard','Max','Ultra'],EF_POS=[.04,.215,.39,.57,.76,.965],EF_TICKS=[.055,.233,.411,.589,.767,.945],EF_ENDS=['#a05a8c','#b0609a','#a463b8','#8f66c9','#7a62c8','#7a62c8'],EF_G=5,EF_M=[1,5,10],EF_REC=1;
+const efLvl=()=>Math.max(0,Math.min(EF_G,+S.pw||0)),efMul=()=>EF_M.includes(+S.pwm)?+S.pwm:1;
+const efName=i=>EF_L[i]+(i==EF_G&&efMul()>1?' x'+efMul():'');
+const efB=m=>m==10?1.5:m==5?1.25:1;
+function efHTML(){const i=efLvl(),m=efMul();let rays='';
+ for(let k=0;k<20;k++){const a=k/20*Math.PI*2,r1=19+(k%3)*2,r2=34+(k%4)*5;rays+=`<line x1="${(Math.cos(a)*r1).toFixed(2)}" y1="${(Math.sin(a)*r1).toFixed(2)}" x2="${(Math.cos(a)*r2).toFixed(2)}" y2="${(Math.sin(a)*r2).toFixed(2)}" stroke="${['#7fe3ff','#b79cff','#e9a8ff'][k%3]}" stroke-width="${k%2?1.4:1.8}"/>`}
+ return `<div class="ef ${i==EF_G?'ef-galaxy':''}" style="--p:${EF_POS[i]};--fill-end:${EF_ENDS[i]};--b:${efB(m)}">
+ <div class="ef-head"><div class="ef-title"><span class="ef-k">Усилие</span><span class="ef-v">${efName(i)}</span></div><svg class="ef-help" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="8.2"/><path d="M7.7 7.8a2.4 2.4 0 1 1 3.4 2.2c-.8.4-1.1.9-1.1 1.6"/><circle cx="10" cy="14.2" r=".5" fill="currentColor"/></svg></div>
+ <div class="ef-ends"><span>Быстрее</span><span>Умнее</span></div>
+ <div class="ef-trk" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="${EF_G}" aria-valuenow="${i}" aria-valuetext="${EF_L[i]}">
+  <div class="ef-track"><div class="ef-fill"></div><canvas class="ef-galaxy-cv"></canvas><div class="ef-ticks">${EF_TICKS.map((x,k)=>`<div class="ef-tick ${k==EF_REC?'ef-rec':''}" style="left:${x*100}%"></div>`).join('')}</div></div>
+  <div class="ef-thumb"><div class="ef-halo"></div><div class="ef-rays"><svg viewBox="-55 -55 110 110">${rays}</svg></div>
+   <svg class="ef-icon" viewBox="0 0 24 24"><defs><linearGradient id="efGalaxy" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b7a2ff"/><stop offset="1" stop-color="#6a4ff0"/></linearGradient></defs><path class="ef-star-fill ef-star-stroke" stroke-width="1.8" stroke-linejoin="round" d="M12 1.6C12.9 7.6 16.4 11.1 22.4 12C16.4 12.9 12.9 16.4 12 22.4C11.1 16.4 7.6 12.9 1.6 12C7.6 11.1 11.1 7.6 12 1.6Z"/><g class="ef-sparks" fill="#fff"><circle cx="12" cy="9" r=".7"/><circle cx="15" cy="12" r=".55"/><circle cx="12" cy="15.2" r=".65"/><circle cx="9" cy="12" r=".5"/></g></svg></div>
+ </div>
+ <div class="ef-foot"><div class="ef-rec-label">Рекомендуется</div><div class="ef-chips">${EF_M.map(x=>`<button class="ef-chip ${x==m?'ef-on':''}" data-m="${x}" type="button">x${x}</button>`).join('')}</div></div></div>`}
+let EF=null;
+// efInit() — навесить поведение на карточку «Усилие» после отрисовки (ползунок, чипы, анимация «галактики»).
+function efInit(){
+ if(EF){EF.off();EF=null}
+ const card=$('.ef');if(!card)return;
+ const Q=s=>card.querySelector(s),label=Q('.ef-v'),thumb=Q('.ef-thumb'),wrap=Q('.ef-trk'),fill=Q('.ef-fill'),cv=Q('.ef-galaxy-cv'),ctx=cv.getContext('2d'),chips=card.querySelectorAll('.ef-chip');
+ let cur=-1,drag=false,labelT=0,flashT=0,cells=[],cw=0,ch=0,dpr=1,gOn=false,reveal=0,raf=0,t0=0,speed=1,gain=1,ro=null;
+ const PAL=['#2b2060','#4a2f9a','#7b4bd6','#b266e0','#e07ad0','#5fd0ea','#ffffff'],CELL=6,GAP=1.6,rnd=s=>{const x=Math.sin(s*127.1)*43758.5453;return x-Math.floor(x)};
+ const setLabel=x=>{if(label.textContent===x)return;clearTimeout(labelT);label.classList.remove('ef-in');label.classList.add('ef-out');labelT=setTimeout(()=>{label.textContent=x;label.classList.remove('ef-out');label.classList.add('ef-in');void label.offsetWidth;label.classList.remove('ef-in')},160)};
+ // мозаика мерцающих пикселей на треке (режим «галактика»)
+ const build=()=>{dpr=window.devicePixelRatio||1;cw=cv.offsetWidth;ch=cv.offsetHeight;cv.width=Math.round(cw*dpr);cv.height=Math.round(ch*dpr);const st=CELL+GAP,cols=Math.ceil(cw/st),rows=Math.max(1,Math.floor(ch/st)),oy=(ch-rows*st+GAP)/2;cells=[];
+  for(let c=0;c<cols;c++)for(let r=0;r<rows;r++){const s=c*31+r*17+3,x01=cols>1?c/(cols-1):0,lit=Math.pow(x01,.8)*.95+rnd(s)*.3;let idx=Math.min(PAL.length-1,Math.floor(lit*(PAL.length-.2)*(.55+x01*.6)));if(rnd(s+9)>.45+x01*.5)idx=Math.max(0,idx-2);cells.push({x:c*st,y:oy+r*st,x01,color:PAL[idx],base:.25+lit*.6,sp:1.2+rnd(s+4)*3.2,ph:rnd(s+7)*6.28})}};
+ const draw=ts=>{if(!card.isConnected){raf=0;return}if(!t0)t0=ts;const t=(ts-t0)/1000;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,cw,ch);const tg=gOn?1:0;reveal+=(tg-reveal)*.12;if(Math.abs(tg-reveal)<.002)reveal=tg;
+  for(const c of cells){const vis=Math.max(0,Math.min(1,reveal*1.25-(1-c.x01)*.9+.05));if(vis<=0)continue;const tw=.5+.5*Math.sin(t*c.sp*speed+c.ph);ctx.globalAlpha=Math.min(1,c.base*(.55+.45*tw)*vis*gain);ctx.fillStyle=c.color;ctx.fillRect(c.x,c.y,CELL,CELL)}
+  ctx.globalAlpha=1;raf=(gOn||reveal>0)?requestAnimationFrame(draw):0};
+ const kick=()=>{if(!raf)raf=requestAnimationFrame(draw)};
+ const flash=()=>{card.classList.add('ef-burst');clearTimeout(flashT);flashT=setTimeout(()=>card.classList.remove('ef-burst'),1700)};
+ const goTo=(i,quiet)=>{card.style.setProperty('--p',EF_POS[i]);card.style.setProperty('--fill-end',EF_ENDS[i]);setLabel(efName(i));thumb.classList.add('ef-bump');setTimeout(()=>thumb.classList.remove('ef-bump'),180);
+  if(i===EF_G){card.classList.add('ef-galaxy');gOn=true;kick();if(!quiet)flash()}else{card.classList.remove('ef-galaxy','ef-burst');clearTimeout(flashT);gOn=false;kick()}};
+ const notify=()=>{S.pw=cur;S.pwm=efMul();sv();MiaAPI.call('effort.set',{level:cur,mult:efMul()});window.dispatchEvent(new CustomEvent('effortchange',{detail:{level:cur,name:efName(cur),mult:efMul()}}))};
+ const select=(i,silent,quiet)=>{if(i===cur)return;cur=i;goTo(i,quiet);wrap.setAttribute('aria-valuenow',i);wrap.setAttribute('aria-valuetext',EF_L[i]);if(!silent){if(S.haptic&&navigator.vibrate)navigator.vibrate(8);notify()}};
+ const applyMult=()=>{const m=efMul();card.style.setProperty('--b',efB(m));speed=m==10?2.2:m==5?1.5:1;gain=m==10?1.3:m==5?1.15:1;chips.forEach(c=>c.classList.toggle('ef-on',+c.dataset.m===m))};
+ const setMult=(m,silent)=>{if(!EF_M.includes(m))return;S.pwm=m;applyMult();if(cur===EF_G){setLabel(efName(EF_G));flash()}if(!silent&&cur===EF_G)notify();else sv()};
+ const nearest=x=>{const r=wrap.getBoundingClientRect(),f=Math.max(0,Math.min(1,(x-r.left)/r.width));let b=0,d=9;EF_POS.forEach((p,i)=>{const dd=Math.abs(p-f);if(dd<d){d=dd;b=i}});return b};
+ chips.forEach(c=>c.addEventListener('click',()=>{if(!ED)setMult(+c.dataset.m)}));
+ wrap.addEventListener('pointerdown',e=>{if(ED)return;drag=true;wrap.classList.add('ef-drag');try{wrap.setPointerCapture(e.pointerId)}catch(x){}if(cur===EF_G)flash();select(nearest(e.clientX))});
+ wrap.addEventListener('pointermove',e=>{if(drag)select(nearest(e.clientX))});
+ const end=()=>{drag=false;wrap.classList.remove('ef-drag')};
+ wrap.addEventListener('pointerup',end);wrap.addEventListener('pointercancel',end);
+ wrap.addEventListener('keydown',e=>{if(e.key=='ArrowRight')select(Math.min(EF_G,cur+1));else if(e.key=='ArrowLeft')select(Math.max(0,cur-1))});
+ build();if(window.ResizeObserver){ro=new ResizeObserver(build);ro.observe(cv)}
+ applyMult();select(efLvl(),true,true);
+ // API для приложения: EffortWidget.set(уровень 0..5, множитель 1|5|10), EffortWidget.get()
+ window.EffortWidget={set:(i,m)=>{S.pw=Math.max(0,Math.min(EF_G,i|0));if(m)S.pwm=m;sv();R()},get:()=>({level:efLvl(),mult:efMul()})};
+ EF={off(){cancelAnimationFrame(raf);clearTimeout(labelT);clearTimeout(flashT);if(ro)ro.disconnect()}}}
+// Перетаскивание бабблов (Live, музыка): после сдвига >7px позиция сохраняется в S.pos; DBS гасит клик сразу после перетаскивания.
+/* draggable bubbles: Live, music, 3D */
+let BD;document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-dgb]');if(!b||ED||e.target.closest('u,.pc,[data-m3x]'))return;const r=b.getBoundingClientRect();BD={b,k:b.dataset.dgb,x:e.clientX,y:e.clientY,dx:e.clientX-r.left,dy:e.clientY-r.top,m:0}});
+document.addEventListener('pointermove',e=>{if(!BD)return;if(!BD.m&&Math.hypot(e.clientX-BD.x,e.clientY-BD.y)<7)return;BD.m=1;const c=$('.cht').getBoundingClientRect(),b=BD.b,x=Math.max(0,Math.min(c.width-b.offsetWidth,e.clientX-c.left-BD.dx)),y=Math.max(0,Math.min(c.height-b.offsetHeight,e.clientY-c.top-BD.dy));
+ b.style.left=x+'px';b.style.top=y+'px';b.style.right='auto';b.style.bottom='auto';b.style.margin='0';BD.p=[x,y]});
+['pointerup','pointercancel'].forEach(n=>document.addEventListener(n,()=>{if(BD&&BD.m){S.pos[BD.k]=BD.p;sv();DBS=Date.now()}BD=null}));
+// ===== I18N — перевод интерфейса =====
+// Экраны пишутся на русском (это «ключи»). ROWS — таблица: русский | English | 中文 | Español | Deutsch.
+// После каждой отрисовки tr() заменяет тексты в DOM по таблице; T()/trs() переводят строки в коде (уведомления, ответы).
+// В приложении: заменить на обычные строковые ресурсы (strings.xml / values-en, values-zh …) — ключи те же.
+const ROWS=`Погода|Weather|天气|Clima|Wetter
+Курс USD / RUB|USD / RUB rate|美元 / 卢布汇率|Cambio USD / RUB|USD / RUB-Kurs
+Нагрузка устройства|Device load|设备负载|Carga del dispositivo|Gerätelast
+Время|Time|时间|Hora|Zeit
+Токены и лимиты|Tokens and limits|令牌与限额|Tokens y límites|Tokens und Limits
+Мощность ИИ|AI power|AI 性能|Potencia de IA|KI-Leistung
+Усилие|Effort|强度|Esfuerzo|Aufwand
+Быстрее|Faster|更快|Más rápido|Schneller
+Умнее|Smarter|更聪明|Más inteligente|Intelligenter
+Рекомендуется|Recommended|推荐|Recomendado|Empfohlen
+Не получилось получить ответ|Couldn't get a reply|未能获得回复|No se pudo obtener respuesta|Keine Antwort erhalten
+Спросить у ИИ (API)|Ask the AI (API)|询问 AI (API)|Preguntar a la IA (API)|KI fragen (API)
+YouTube поиск|YouTube search|YouTube 搜索|Búsqueda en YouTube|YouTube-Suche
+Google поиск|Google search|Google 搜索|Búsqueda en Google|Google-Suche
+Напечатать текст|Type text|输入文字|Escribir texto|Text eingeben
+Приветствие / отклик|Greeting / reply|问候 / 回应|Saludo / respuesta|Begrüßung / Antwort
+Открыть ссылку|Open link|打开链接|Abrir enlace|Link öffnen
+Запустить приложение|Launch app|启动应用|Abrir aplicación|App starten
+Просто ответить фразой|Just reply with a phrase|直接回复一句话|Responder con una frase|Nur mit Satz antworten
+Управление медиа|Media control|媒体控制|Control multimedia|Mediensteuerung
+Сменить модель|Switch model|切换模型|Cambiar modelo|Modell wechseln
+Анимация Mia AI|Mia AI animation|Mia AI 动画|Animación de Mia AI|Mia-AI-Animation
+Случайная реакция|Random reaction|随机反应|Reacción aleatoria|Zufällige Reaktion
+Все|All|全部|Todo|Alle
+Авто|Auto|自动|Auto|Auto
+Быстро|Fast|快速|Rápido|Schnell
+Средне|Medium|中等|Medio|Mittel
+Высоко|High|高|Alto|Hoch
+Ультра|Ultra|超高|Ultra|Ultra
+Команды|Commands|命令|Comandos|Befehle
+Виджеты|Widgets|小组件|Widgets|Widgets
+Персонализация|Personalization|个性化|Personalización|Personalisierung
+Задачи|Tasks|任务|Tareas|Aufgaben
+Агент|Agent|智能体|Agente|Agent
+Терминал|Terminal|终端|Terminal|Terminal
+Настройки|Settings|设置|Ajustes|Einstellungen
+Профиль|Profile|个人资料|Perfil|Profil
+Аккаунт|Account|账户|Cuenta|Konto
+Ассистент|Assistant|助手|Asistente|Assistent
+Режим ответа|Reply mode|回复模式|Modo de respuesta|Antwortmodus
+Баланс|Balanced|均衡|Equilibrado|Ausgewogen
+Глубоко|Deep|深入|Profundo|Gründlich
+Провайдеры и ключи|Providers and keys|提供商与密钥|Proveedores y claves|Anbieter und Schlüssel
+OpenRouter, OpenAI, Gemini, локальные|OpenRouter, OpenAI, Gemini, local|OpenRouter、OpenAI、Gemini、本地|OpenRouter, OpenAI, Gemini, locales|OpenRouter, OpenAI, Gemini, lokal
+Голос и звук|Voice and sound|语音与声音|Voz y sonido|Stimme und Ton
+Озвучка, вейк-слова|Speech, wake words|朗读、唤醒词|Voz, palabras de activación|Sprachausgabe, Wake-Wörter
+Модели и сцена|Models and scene|模型与场景|Modelos y escena|Modelle und Szene
+3D-модель, свет|3D model, lighting|3D 模型、灯光|Modelo 3D, luz|3D-Modell, Licht
+Система|System|系统|Sistema|System
+Оверлей|Overlay|悬浮窗|Superposición|Overlay
+Размер, прозрачность, прилипание|Size, opacity, snapping|大小、透明度、吸附|Tamaño, opacidad, anclaje|Größe, Transparenz, Einrasten
+Разрешения|Permissions|权限|Permisos|Berechtigungen
+Микрофон, контакты, оверлей|Microphone, contacts, overlay|麦克风、联系人、悬浮窗|Micrófono, contactos, superposición|Mikrofon, Kontakte, Overlay
+Для разработчиков|For developers|开发者选项|Para desarrolladores|Für Entwickler
+Логи|Logs|日志|Registros|Protokolle
+О приложении|About|关于应用|Acerca de la app|Über die App
+Версия 1.0.0|Version 1.0.0|版本 1.0.0|Versión 1.0.0|Version 1.0.0
+Управление голосом|Voice control|语音控制|Control por voz|Sprachsteuerung
+Слушать микрофон|Listen to microphone|监听麦克风|Escuchar micrófono|Mikrofon abhören
+Зови меня|Call me|唤我名字|Llámame|Ruf mich
+Как слушать|How to listen|监听方式|Cómo escuchar|Hörmodus
+Имя + команда|Name + command|名字 + 命令|Nombre + comando|Name + Befehl
+Имя, затем команда|Name, then command|先名字，后命令|Nombre y luego comando|Erst Name, dann Befehl
+Озвучка|Speech output|语音朗读|Voz de respuesta|Sprachausgabe
+Озвучивать ответы|Read replies aloud|朗读回复|Leer respuestas en voz alta|Antworten vorlesen
+Голос|Voice|声音|Voz|Stimme
+Женский|Female|女声|Femenina|Weiblich
+Мужской|Male|男声|Masculina|Männlich
+Системный|System default|系统默认|Del sistema|Systemstimme
+Громкость Mia AI|Mia AI volume|Mia AI 音量|Volumen de Mia AI|Mia-AI-Lautstärke
+Громкость|Volume|音量|Volumen|Lautstärke
+Приглушать музыку при речи|Duck music while speaking|说话时降低音乐音量|Bajar la música al hablar|Musik beim Sprechen dämpfen
+Модель|Model|模型|Modelo|Modell
+Папка с моделями|Models folder|模型文件夹|Carpeta de modelos|Modellordner
+Обновить список|Refresh list|刷新列表|Actualizar lista|Liste aktualisieren
+Сцена|Scene|场景|Escena|Szene
+Свет и модель|Light and model|灯光与模型|Luz y modelo|Licht und Modell
+Цвет, яркость, размер|Colour, brightness, size|颜色、亮度、大小|Color, brillo, tamaño|Farbe, Helligkeit, Größe
+Плавающее окно|Floating window|悬浮窗口|Ventana flotante|Schwebendes Fenster
+Освещение|Lighting|照明|Iluminación|Beleuchtung
+Цвет света|Light colour|光线颜色|Color de luz|Lichtfarbe
+Яркость света|Light brightness|光线亮度|Brillo de luz|Lichthelligkeit
+Внешний вид|Appearance|外观|Apariencia|Aussehen
+Цвет волос|Hair colour|发色|Color de pelo|Haarfarbe
+Камера|Camera|相机|Cámara|Kamera
+Размер модели|Model size|模型大小|Tamaño del modelo|Modellgröße
+Лимит кадров|Frame limit|帧率上限|Límite de FPS|Bildratenlimit
+Размер|Size|大小|Tamaño|Größe
+Пресет|Preset|预设|Preajuste|Voreinstellung
+Ширина|Width|宽度|Ancho|Breite
+Высота|Height|高度|Alto|Höhe
+Прозрачность|Opacity|透明度|Opacidad|Transparenz
+Поведение|Behaviour|行为|Comportamiento|Verhalten
+Заблокировать окно|Lock window|锁定窗口|Bloquear ventana|Fenster sperren
+Прилипание к краю|Snap to edge|吸附边缘|Anclar al borde|Am Rand einrasten
+Физика при перетаскивании|Drag physics|拖动物理效果|Física al arrastrar|Physik beim Ziehen
+Показывать рамку|Show frame|显示边框|Mostrar marco|Rahmen anzeigen
+Кнопки на оверлее|Overlay buttons|悬浮窗按钮|Botones en la superposición|Overlay-Schaltflächen
+Сбросить позицию|Reset position|重置位置|Restablecer posición|Position zurücksetzen
+Основные|Essential|基本|Principales|Grundlegend
+Поверх других окон|Display over other apps|显示在其他应用上层|Sobre otras apps|Über anderen Apps
+Голосовые команды|Voice commands|语音命令|Comandos de voz|Sprachbefehle
+Контакты|Contacts|联系人|Contactos|Kontakte
+Для «напиши» и «позвони»|For “write” and “call”|用于“发消息”和“打电话”|Para «escribe» y «llama»|Für „schreibe“ und „ruf an“
+Дополнительные|Additional|附加|Adicionales|Zusätzlich
+Уведомления|Notifications|通知|Notificaciones|Benachrichtigungen
+Работа в фоне|Background work|后台运行|Trabajo en segundo plano|Hintergrundbetrieb
+Спецвозможности|Accessibility|无障碍|Accesibilidad|Bedienungshilfen
+Ввод текста голосом|Voice text input|语音输入文字|Entrada de texto por voz|Texteingabe per Sprache
+Микрофон|Microphone|麦克风|Micrófono|Mikrofon
+Микрофон гарнитуры|Headset microphone|耳机麦克风|Micrófono del auricular|Headset-Mikrofon
+Тема|Theme|主题|Tema|Design
+Тема оформления|Colour theme|配色主题|Tema de color|Farbdesign
+Фиолет|Violet|紫罗兰|Violeta|Violett
+Зелень|Green|翠绿|Verde|Grün
+Роза|Rose|玫瑰|Rosa|Rosé
+Моно|Mono|单色|Mono|Mono
+Океан|Ocean|海洋|Océano|Ozean
+Оформление|Styling|样式设计|Diseño|Gestaltung
+Форма элементов|Element shape|元素形状|Forma de elementos|Elementform
+Круглые|Rounded|圆润|Redondeadas|Rund
+Строгие|Sharp|方正|Rectas|Eckig
+Размер текста в чате|Chat text size|聊天文字大小|Tamaño del texto del chat|Textgröße im Chat
+Плотность списков|List density|列表密度|Densidad de listas|Listendichte
+Обычная|Normal|标准|Normal|Normal
+Компактная|Compact|紧凑|Compacta|Kompakt
+Фон|Background|背景|Fondo|Hintergrund
+Фоновые эффекты|Background effects|背景特效|Efectos de fondo|Hintergrundeffekte
+Анимация фона|Animated background|背景动画|Fondo animado|Animierter Hintergrund
+Яркость фона|Background brightness|背景亮度|Brillo del fondo|Hintergrundhelligkeit
+Главный экран|Home screen|主屏幕|Pantalla principal|Startbildschirm
+Приветствие|Greeting|问候语|Saludo|Begrüßung
+Быстрые подсказки|Quick suggestions|快捷建议|Sugerencias rápidas|Schnellvorschläge
+Отклик|Feedback|反馈|Respuesta|Rückmeldung
+Вибро-отклик|Haptic feedback|震动反馈|Vibración|Haptisches Feedback
+Короткая вибрация при нажатии|Short vibration on tap|点按时短震动|Vibración corta al tocar|Kurze Vibration beim Tippen
+Язык|Language|语言|Idioma|Sprache
+Язык интерфейса|Interface language|界面语言|Idioma de la interfaz|Oberflächensprache
+Язык ответов|Reply language|回复语言|Idioma de respuesta|Antwortsprache
+Ник|Nickname|昵称|Apodo|Spitzname
+Ваш ник|Your nickname|你的昵称|Tu apodo|Dein Spitzname
+Изменить аватар|Change avatar|更换头像|Cambiar avatar|Avatar ändern
+Доступ|Access|访问|Acceso|Zugang
+Войти в аккаунт|Sign in|登录账户|Iniciar sesión|Anmelden
+Выйти|Sign out|退出|Cerrar sesión|Abmelden
+Версия|Version|版本|Versión|Version
+Сборка|Build|构建|Compilación|Build
+Токены|Tokens|令牌|Tokens|Tokens
+Запросы|Requests|请求|Solicitudes|Anfragen
+Мощность|Power|性能|Potencia|Leistung
+Облачно|Cloudy|多云|Nublado|Bewölkt
+ОЗУ|RAM|内存|RAM|RAM
+ЦП|CPU|处理器|CPU|CPU
+Темп|Temp|温度|Temp.|Temp.
+Исполнитель|Artist|艺术家|Artista|Interpret
+Добавить модель|Add model|添加模型|Añadir modelo|Modell hinzufügen
+С чего начнём?|Where shall we start?|我们从哪里开始？|¿Por dónde empezamos?|Womit fangen wir an?
+Включи музыку|Play some music|播放音乐|Pon música|Spiel Musik
+Расскажи что-нибудь интересное|Tell me something interesting|讲点有趣的事|Cuéntame algo interesante|Erzähl mir etwas Interessantes
+Помоги с настройками|Help me with settings|帮我设置|Ayúdame con los ajustes|Hilf mir bei den Einstellungen
+Добавить|Add|添加|Añadir|Hinzufügen
+Стиль|Style|样式|Estilo|Stil
+Готово|Done|完成|Listo|Fertig
+Сообщение|Message|消息|Mensaje|Nachricht
+Поиск по названию или триггеру|Search by name or trigger|按名称或触发词搜索|Buscar por nombre o disparador|Nach Name oder Trigger suchen
+Поиск провайдеров|Search providers|搜索提供商|Buscar proveedores|Anbieter suchen
+Свой провайдер|Custom provider|自定义提供商|Proveedor propio|Eigener Anbieter
+Модели|Models|模型|Modelos|Modelle
+Почта не указана|No email set|未设置邮箱|Sin correo|Keine E-Mail
+Вы не вошли|Not signed in|未登录|Sin iniciar sesión|Nicht angemeldet
+Сменить фото|Change photo|更换照片|Cambiar foto|Foto ändern
+Почта|Email|邮箱|Correo|E-Mail
+Использование|Usage|使用情况|Uso|Nutzung
+Запросы за месяц|Requests this month|本月请求|Solicitudes del mes|Anfragen diesen Monat
+Тариф|Plan|套餐|Plan|Tarif
+Данные|Data|数据|Datos|Daten
+Синхронизация чатов|Chat sync|聊天同步|Sincronizar chats|Chat-Synchronisierung
+Между устройствами|Across devices|跨设备|Entre dispositivos|Geräteübergreifend
+Резервная копия|Backup|备份|Copia de seguridad|Sicherung
+Раз в неделю|Weekly|每周一次|Una vez por semana|Wöchentlich
+Экспорт данных|Export data|导出数据|Exportar datos|Daten exportieren
+Выйти из аккаунта|Sign out of account|退出账户|Cerrar sesión de la cuenta|Vom Konto abmelden
+Сбросить все данные|Reset all data|重置所有数据|Restablecer todos los datos|Alle Daten zurücksetzen
+Сбросить все данные приложения?|Reset all app data?|重置应用的所有数据？|¿Restablecer todos los datos de la app?|Alle App-Daten zurücksetzen?
+Новая задача|New task|新任务|Nueva tarea|Neue Aufgabe
+Активные|Active|进行中|Activas|Aktiv
+Задач нет — добавьте первую|No tasks — add your first|暂无任务，添加第一个吧|Sin tareas: añade la primera|Keine Aufgaben – füge die erste hinzu
+Цель|Goal|目标|Objetivo|Ziel
+Например: подготовь план поездки|For example: plan a trip|例如：制定旅行计划|Por ejemplo: prepara un plan de viaje|Zum Beispiel: Reiseplan erstellen
+Остановить|Stop|停止|Detener|Stoppen
+Запустить агента|Start agent|启动智能体|Iniciar agente|Agent starten
+Ход выполнения|Progress|执行进度|Progreso|Fortschritt
+ожидает|waiting|等待中|en espera|wartet
+Возможности|Features|功能|Funciones|Funktionen
+Поиск в сети|Web search|网络搜索|Búsqueda web|Websuche
+Доступ к файлам|File access|文件访问|Acceso a archivos|Dateizugriff
+Управление приложениями|App control|应用控制|Control de apps|App-Steuerung
+Подтверждать действия|Confirm actions|确认操作|Confirmar acciones|Aktionen bestätigen
+Пусто|Empty|空|Vacío|Leer
+Копировать|Copy|复制|Copiar|Kopieren
+Очистить|Clear|清除|Borrar|Leeren
+Провайдеры|Providers|提供商|Proveedores|Anbieter
+Название|Name|名称|Nombre|Name
+Адрес API (https://…)|API address (https://…)|API 地址 (https://…)|Dirección de la API (https://…)|API-Adresse (https://…)
+API-ключ|API key|API 密钥|Clave de API|API-Schlüssel
+Адрес сервера|Server address|服务器地址|Dirección del servidor|Serveradresse
+Закрепить в списке|Pin to list|固定到列表|Fijar en la lista|An Liste anheften
+Удалить|Delete|删除|Eliminar|Löschen
+Ничего не найдено|Nothing found|未找到|No se encontró nada|Nichts gefunden
+усл.|cond.|条件|cond.|Bed.
+Быстрая панель|Quick panel|快捷面板|Panel rápido|Schnellleiste
+Недавние|Recent|最近|Recientes|Zuletzt
+Триггеры|Triggers|触发词|Disparadores|Trigger
+Условие|Condition|条件|Condición|Bedingung
+Действие|Action|动作|Acción|Aktion
+Анимация|Animation|动画|Animación|Animation
+Открыто приложение|App is open|应用已打开|App abierta|App ist geöffnet
+Подключён к Wi-Fi|Connected to Wi-Fi|已连接 Wi-Fi|Conectado a Wi-Fi|Mit WLAN verbunden
+Подключена Bluetooth-гарнитура|Bluetooth headset connected|已连接蓝牙耳机|Auricular Bluetooth conectado|Bluetooth-Headset verbunden
+Телефон на зарядке|Phone is charging|手机正在充电|Teléfono cargando|Telefon lädt
+Время суток|Time of day|时间段|Hora del día|Tageszeit
+Заряд ниже, %|Battery below, %|电量低于 %|Batería por debajo de, %|Akku unter, %
+Играет музыка|Music is playing|正在播放音乐|Suena música|Musik läuft
+Включён «Не беспокоить»|“Do not disturb” is on|已开启“勿扰”|«No molestar» activado|„Nicht stören“ ist an
+Я нахожусь в месте|I am at a place|我在某个地点|Estoy en un lugar|Ich bin an einem Ort
+Экран разблокирован|Screen is unlocked|屏幕已解锁|Pantalla desbloqueada|Bildschirm entsperrt
+Название приложения|App name|应用名称|Nombre de la app|App-Name
+Имя сети (SSID)|Network name (SSID)|网络名称 (SSID)|Nombre de red (SSID)|Netzwerkname (SSID)
+Название устройства|Device name|设备名称|Nombre del dispositivo|Gerätename
+Дом|Home|家|Casa|Zuhause
+Все фразы через запятую: на ютубе, на ютуб, в ютубе|All phrases, comma-separated: on youtube, in youtube|所有短语用逗号分隔：在油管，油管上|Todas las frases separadas por comas: en youtube, por youtube|Alle Phrasen, durch Kommas getrennt: auf youtube, bei youtube
+Параметр|Parameter|参数|Parámetro|Parameter
+Что скажет Mia AI|What Mia AI will say|Mia AI 会说什么|Lo que dirá Mia AI|Was Mia AI sagen wird
+Отмена|Cancel|取消|Cancelar|Abbrechen
+Команда|Command|命令|Comando|Befehl
+Перетащи блок сюда|Drop a block here|把模块拖到这里|Arrastra un bloque aquí|Block hierher ziehen
+Проверить|Test|测试|Probar|Testen
+Сохранить|Save|保存|Guardar|Speichern
+Включаю музыку|Playing music|正在播放音乐|Reproduciendo música|Musik wird gestartet
+Пауза|Paused|已暂停|En pausa|Pausiert
+Слушаю…|Listening…|正在聆听…|Escuchando…|Ich höre zu…
+Фото|Photo|照片|Foto|Foto
+Файл|File|文件|Archivo|Datei
+Пока нечего озвучивать|Nothing to read aloud yet|暂无可朗读内容|Aún no hay nada que leer|Noch nichts zum Vorlesen
+Озвучка не поддерживается|Speech output isn't supported|不支持语音朗读|Voz no compatible|Sprachausgabe nicht unterstützt
+Стиль виджетов|Widget style|小组件样式|Estilo de widgets|Widget-Stil
+Размытие|Blur|模糊|Desenfoque|Unschärfe
+С размытием|With blur|有模糊|Con desenfoque|Mit Unschärfe
+Без размытия|No blur|无模糊|Sin desenfoque|Ohne Unschärfe
+Фон виджетов|Widget background|小组件背景|Fondo de widgets|Widget-Hintergrund
+С фоном|With background|有背景|Con fondo|Mit Hintergrund
+Без фона|No background|无背景|Sin fondo|Ohne Hintergrund
+Добавить виджет|Add widget|添加小组件|Añadir widget|Widget hinzufügen
+Все виджеты уже добавлены|All widgets are already added|已添加所有小组件|Ya están todos los widgets|Alle Widgets sind bereits hinzugefügt
+Следующий трек|Next track|下一首|Pista siguiente|Nächster Titel
+Предыдущий трек|Previous track|上一首|Pista anterior|Vorheriger Titel
+Анализ цели|Analysing goal|分析目标|Analizando objetivo|Ziel analysieren
+Составление плана|Making a plan|制定计划|Creando plan|Plan erstellen
+Обработка данных|Processing data|处理数据|Procesando datos|Daten verarbeiten
+Подготовка результата|Preparing result|准备结果|Preparando resultado|Ergebnis vorbereiten
+Агент завершил работу|Agent finished|智能体已完成|El agente ha terminado|Agent ist fertig
+Позиции сброшены|Positions reset|位置已重置|Posiciones restablecidas|Positionen zurückgesetzt
+Новых моделей нет|No new models|没有新模型|No hay modelos nuevos|Keine neuen Modelle
+Найдено моделей|Models found|找到的模型|Modelos encontrados|Gefundene Modelle
+Логи скопированы|Logs copied|日志已复制|Registros copiados|Protokolle kopiert
+Проверка|Test|测试|Prueba|Test
+без действия|no action|无动作|sin acción|keine Aktion
+Данные экспортированы|Data exported|数据已导出|Datos exportados|Daten exportiert
+Настройка оверлея|Overlay setup|悬浮窗设置|Ajuste de superposición|Overlay einrichten
+Идеи для дизайна|Design ideas|设计灵感|Ideas de diseño|Design-Ideen
+Рецепт пасты|Pasta recipe|意面食谱|Receta de pasta|Pasta-Rezept
+Голосовой ИИ-ассистент с живым персонажем|Voice AI assistant with a living character|拥有生动角色的语音 AI 助手|Asistente de voz con IA y un personaje con vida|Sprach-KI-Assistent mit lebendiger Figur
+Поделиться|Share|分享|Compartir|Teilen
+Проверить обновления|Check for updates|检查更新|Buscar actualizaciones|Nach Updates suchen
+О Mia AI|About Mia AI|关于 Mia AI|Sobre Mia AI|Über Mia AI
+Mia AI — личный голосовой помощник, который живёт на экране вашего телефона. Он откликается на имя, отвечает через выбранную модель ИИ, управляет музыкой, приложениями и задачами и выглядит как живой персонаж.|Mia AI is a personal voice assistant that lives on your phone screen. It answers to its name, replies through the AI model you choose, controls music, apps and tasks, and looks like a living character.|Mia AI 是常驻在手机屏幕上的个人语音助手。它会响应你的呼唤，通过你选择的 AI 模型回答，控制音乐、应用和任务，并以生动的角色形象呈现。|Mia AI es un asistente de voz personal que vive en la pantalla de tu teléfono. Responde a su nombre, contesta con el modelo de IA que elijas, controla música, apps y tareas, y se ve como un personaje con vida.|Mia AI ist ein persönlicher Sprachassistent auf deinem Handy-Bildschirm. Er hört auf seinen Namen, antwortet über das gewählte KI-Modell, steuert Musik, Apps und Aufgaben und wirkt wie eine lebendige Figur.
+Голосовой ассистент|Voice assistant|语音助手|Asistente de voz|Sprachassistent
+Слушает по имени и выполняет команды голосом|Listens for its name and obeys voice commands|听到名字后执行语音命令|Escucha su nombre y obedece comandos de voz|Hört auf den Namen und führt Sprachbefehle aus
+Живой персонаж|Living character|生动角色|Personaje con vida|Lebendige Figur
+Аватар поверх других окон|An avatar over other apps|悬浮在其他应用上的头像|Un avatar sobre otras apps|Ein Avatar über anderen Apps
+Команды и условия|Commands and conditions|命令与条件|Comandos y condiciones|Befehle und Bedingungen
+Свои триггеры и условия запуска|Your own triggers and run conditions|自定义触发词与运行条件|Tus disparadores y condiciones|Eigene Trigger und Bedingungen
+Погода, курс, токены, мощность|Weather, rates, tokens, power|天气、汇率、令牌、性能|Clima, cambio, tokens, potencia|Wetter, Kurse, Tokens, Leistung
+Любые модели ИИ|Any AI model|任意 AI 模型|Cualquier modelo de IA|Beliebige KI-Modelle
+OpenRouter, OpenAI, Gemini, локальные и свои|OpenRouter, OpenAI, Gemini, local and custom|OpenRouter、OpenAI、Gemini、本地与自定义|OpenRouter, OpenAI, Gemini, locales y propios|OpenRouter, OpenAI, Gemini, lokal und eigene
+Задачи и агент|Tasks and agent|任务与智能体|Tareas y agente|Aufgaben und Agent
+Списки дел и автономные шаги|To-do lists and autonomous steps|待办清单与自主执行|Listas de tareas y pasos autónomos|To-do-Listen und autonome Schritte
+Темы и оформление|Themes and styling|主题与外观|Temas y diseño|Designs und Gestaltung
+Цвета, формы и живые фоны|Colours, shapes and animated backgrounds|颜色、形状与动态背景|Colores, formas y fondos animados|Farben, Formen und animierte Hintergründe
+Много языков|Many languages|多语言|Muchos idiomas|Viele Sprachen
+Интерфейс на русском, English, 中文, Español, Deutsch|Interface in Русский, English, 中文, Español, Deutsch|界面支持 Русский、English、中文、Español、Deutsch|Interfaz en Русский, English, 中文, Español, Deutsch|Oberfläche auf Русский, English, 中文, Español, Deutsch
+Ссылки|Links|链接|Enlaces|Links
+Telegram-канал|Telegram channel|Telegram 频道|Canal de Telegram|Telegram-Kanal
+Сайт|Website|网站|Sitio web|Webseite
+Поддержка|Support|支持|Soporte|Support
+Чат сообщества|Community chat|社区聊天|Chat de la comunidad|Community-Chat
+Страница поддержки проекта|Donation page|赞助页面|Página de donaciones|Spendenseite
+Политика конфиденциальности|Privacy policy|隐私政策|Política de privacidad|Datenschutzerklärung
+Условия использования|Terms of use|使用条款|Términos de uso|Nutzungsbedingungen
+Не указано|Not set|未填写|Sin definir|Nicht angegeben
+Ссылка пока не указана|No link set yet|尚未填写链接|Aún no hay enlace|Noch kein Link angegeben
+Разработчик|Developer|开发者|Desarrollador|Entwickler
+Имя или команда|Name or team|姓名或团队|Nombre o equipo|Name oder Team
+Что нового|What's new|新功能|Novedades|Neuigkeiten
+Новый экран «О приложении»|New “About” screen|全新的“关于应用”页面|Nueva pantalla «Acerca de la app»|Neuer Bildschirm „Über die App“
+Язык интерфейса: русский, English, 中文, Español, Deutsch|Interface language: Русский, English, 中文, Español, Deutsch|界面语言：Русский、English、中文、Español、Deutsch|Idioma de la interfaz: Русский, English, 中文, Español, Deutsch|Oberflächensprache: Русский, English, 中文, Español, Deutsch
+Редактор виджетов с размытием и фоном|Widget editor with blur and background|支持模糊与背景的小组件编辑器|Editor de widgets con desenfoque y fondo|Widget-Editor mit Unschärfe und Hintergrund
+Команды с условиями и общим полем триггеров|Commands with conditions and a single trigger field|带条件的命令和统一触发词输入框|Comandos con condiciones y un solo campo de disparadores|Befehle mit Bedingungen und einem Trigger-Feld
+Задачи, агент и терминал|Tasks, agent and terminal|任务、智能体和终端|Tareas, agente y terminal|Aufgaben, Agent und Terminal
+Если Mia AI вам нравится — поддержите разработку.|If you like Mia AI, support its development.|如果你喜欢 Mia AI，请支持它的开发。|Si te gusta Mia AI, apoya su desarrollo.|Wenn dir Mia AI gefällt, unterstütze die Entwicklung.
+Поддержать|Support|赞助|Apoyar|Unterstützen
+Поддержать проект|Support the project|支持本项目|Apoyar el proyecto|Projekt unterstützen
+Информация|Information|信息|Información|Informationen
+Лицензии открытого ПО|Open-source licences|开源许可|Licencias de código abierto|Open-Source-Lizenzen
+Ссылка скопирована|Link copied|链接已复制|Enlace copiado|Link kopiert
+Сделано с любовью|Made with love|用心制作|Hecho con cariño|Mit Liebe gemacht
+Все права защищены|All rights reserved|保留所有权利|Todos los derechos reservados|Alle Rechte vorbehalten`.split('\n').map(l=>l.split('|'));
+const DICT={};['en','zh','es','de'].forEach((l,i)=>{DICT[l]={};ROWS.forEach(r=>DICT[l][r[0]]=r[i+1])});
+const LOC=()=>({ru:'ru',en:'en',zh:'zh-CN',es:'es',de:'de'})[S.ui]||'ru';
+const T=x=>{const d=DICT[S.ui];return d&&d[x]!=null?d[x]:x};
+function trs(x){const d=DICT[S.ui];if(!d)return x;if(d[x]!=null)return d[x];
+ if(x.includes(' · '))return x.split(' · ').map(trs).join(' · ');
+ const a=x.match(/^(.+?): (.+)$/);if(a)return trs(a[1])+': '+trs(a[2]);
+ const n=x.match(/^(.*\S) (\d+%?)$/);if(n&&d[n[1]]!=null)return d[n[1]]+' '+n[2];
+ const m=x.match(/^(\d+) (.+)$/);if(m&&d[m[2]]!=null)return m[1]+' '+d[m[2]];
+ return x}
+function tr(root){if(S.ui=='ru'||!root)return;const w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),L=[];while(w.nextNode())L.push(w.currentNode);
+ L.forEach(n=>{if(n.parentElement.closest('.msgs,.tm,.mg'))return;const v=n.nodeValue,t=v.trim();if(!t)return;const r=trs(t);if(r!==t)n.nodeValue=v.replace(t,r)});
+ root.querySelectorAll('[placeholder],[title]').forEach(e=>['placeholder','title'].forEach(a=>{const v=e.getAttribute(a);if(v)e.setAttribute(a,trs(v))}))}
+// ===== ABOUT — данные экрана «О приложении» =====
+// ver/build/about/feat/news — тексты экрана. Ссылки (Telegram, сайт, почта и т.д.) вводятся на самом экране кнопкой-карандашом и хранятся в S.ab.
+const ABOUT={name:'Mia AI',ver:'',build:'',tagline:'Голосовой ИИ-ассистент с живым персонажем',
+ about:'Mia AI — личный голосовой помощник, который живёт на экране вашего телефона. Он откликается на имя, отвечает через выбранную модель ИИ, управляет музыкой, приложениями и задачами и выглядит как живой персонаж.',
+ feat:[['mic','Голосовой ассистент','Слушает по имени и выполняет команды голосом'],['user','Живой персонаж','Аватар поверх других окон'],['cmd','Команды и условия','Свои триггеры и условия запуска'],['grid','Виджеты','Погода, курс, токены, мощность'],['cube','Любые модели ИИ','OpenRouter, OpenAI, Gemini, локальные и свои'],['chk','Задачи и агент','Списки дел и автономные шаги'],['set','Темы и оформление','Цвета, формы и живые фоны'],['globe','Много языков','Интерфейс на русском, English, 中文, Español, Deutsch']],
+ news:[]};
+// openLk(ключ) — открыть ссылку из S.ab (http/mailto); если не указана — подсказка
+function openLk(k){const u=(S.ab[k]||'').trim();if(!u)return toast('Ссылка пока не указана');const url=k=='mail'&&!/^mailto:/.test(u)?'mailto:'+u:(/^(https?:|mailto:)/.test(u)?u:'https://'+u);
+ /* @BRIDGE id=app.openUrl | who=openLk | in={url} | note=открыть ссылку / почту во внешнем приложении */
+ if(MiaAPI.native)MiaAPI.call('app.openUrl',{url});else window.open(url,'_blank')}
+// Волны для темы «Роза» (SVG-линии в #wv).
+/* waves (pink theme) */
+$('#wv').innerHTML=Array.from({length:14},(_,i)=>{let d='M0 100';for(let x=0;x<=1000;x+=25)d+=`L${x} ${100+Math.sin(x/90+i*.25)*(30+i*3)+(i-7)*4}`;return `<path d="${d}" style="animation-delay:${-i*.35}s"/>`}).join('');
+// Старт: если страница внутри приложения — подтянуть реальные данные (аккаунт, виджеты, модели, чаты) и обновлять виджеты раз в минуту.
+if(MiaAPI.native){accSet(MiaAPI.call('account.info'));wload();mload();chload();setInterval(()=>{wload();if(cur()=='chat'&&!ED)rsoft()},60000)}
+R(1);
+</script>
+</body></html>
