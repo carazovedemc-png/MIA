@@ -1,7 +1,0 @@
-/* Mia AI — шрифты. Бандл офлайн: семейства Manrope/Unbounded не тянутся из сети;
-   системные фолбэки (--f уже задаёт их в :root). Этот файл закрывает ссылку
-   <link href="ui/fonts/fonts.css> и точку будущей загрузки фирменных шрифтов. */
-/* При появлении файлов положить сюда:
-@font-face{font-family:'Manrope';src:url('Manrope-Regular.woff2') format('woff2');font-weight:400;font-display:swap}
-@font-face{font-family:'Unbounded';src:url('Unbounded-Bold.woff2') format('woff2');font-weight:700;font-display:swap}
-*/
